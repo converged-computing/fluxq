@@ -178,6 +178,235 @@ and `gromacs` is absent from the flux cluster, so each job matches exactly.
 A job too large for one cluster's nodes is
 infeasible there regardless of software.
 
+### Site agents: clusters that register and pull work
+
+Most HPC sites cannot be reached from outside, but can make outbound
+requests. A **site agent** runs on a login node as you, registers with the
+control plane over HTTPS, and pulls offers of work. The control plane never connects to the site and
+never holds its credentials. This needs **hardened mode** (`--owner-key`):
+every request is signed, and so is every jobspec.
+
+```bash
+# 1. On your machine: make your key. It signs your requests and your jobs.
+./bin/fluxq key generate                  # writes ~/.config/fluxq/user.key, prints your public key
+
+# 2. In the cloud: start the control plane for that key.
+./bin/fluxq serve --owner-key 'ed25519:...' --tls-auto ./tls --queue sqlite \
+    --public-url https://control.example.org:8080     # logs its TLS key pin
+export FLUXQ_PIN='sha256:...'             # the pin from the serve log
+S='--server https://control.example.org:8080'       # every client command takes --server
+
+# 3. Invite a site. The token is single-use and expires in 15 minutes (--ttl).
+#    --allocations lets you add allocations from that site later (see below).
+./bin/fluxq enroll $S --cluster hazel --manager flux --allocations
+
+# 4. On the site's login node (inside or beside a Flux instance):
+export FLUXQ_ENROLL_TOKEN='fqe1....'     # not --token: a command line is visible to other users
+./bin/fluxq agent init --dir ~/.fluxq-agent --cluster hazel --principal 'ed25519:...'
+unset FLUXQ_ENROLL_TOKEN
+$EDITOR ~/.fluxq-agent/policy.json        # the site's own limits; review them
+./bin/fluxq agent run --dir ~/.fluxq-agent            # leave it running (--once: one pull, then exit)
+
+# 5. Back on your machine: submit as usual. The jobspec is signed on the way.
+./bin/fluxq agents  $S                # who is enrolled, last seen, ok or offline
+./bin/fluxq satisfy $S --file examples/job-hostname.json   # where it could go; allocates nothing
+./bin/fluxq submit  $S --file examples/job-hostname.json   # signed here; the scheduler picks the cluster
+./bin/fluxq jobs    $S                # OFFERED -> PENDING -> RUNNING -> COMPLETED
+
+# 6. On the site: turn part of it into resources of your own.
+./bin/fluxq agent alloc   --dir ~/.fluxq-agent --nodes 16 --time 2h   # also --name, --queue, --bank
+./bin/fluxq agent allocs  --dir ~/.fluxq-agent                        # pending, then active
+./bin/fluxq agent release --dir ~/.fluxq-agent --name a1              # give it back early
+
+# 7. From your machine: cut an agent off for good (its cluster leaves the fleet).
+./bin/fluxq agent revoke $S --id agt_...
+```
+
+Every agent command, and where it is run:
+
+| command | run it | what it does |
+|---|---|---|
+| `fluxq key generate [--out PATH]` | your machine | makes your user key; never overwrites one |
+| `fluxq enroll --cluster N [--manager flux] [--allocations] [--owned] [--ttl 15m]` | your machine | prints a single-use token for one site |
+| `fluxq agents` | your machine | enrolled agents, their allocations, `ok` or why not |
+| `fluxq agent revoke --id A` | your machine | cuts an agent off; its work is planned again |
+| `FLUXQ_ENROLL_TOKEN=T fluxq agent init --dir D --principal PUB [--cluster NAME]` | the site | spends the token, makes the agent key, writes `policy.json` |
+| `fluxq agent run --dir D [--once] [--long-poll]` | the site | pulls offers, submits to Flux as you, reports back |
+| `fluxq agent alloc --dir D --nodes N --time 1h [--name A] [--queue Q] [--bank B]` | the site | asks the site scheduler for an allocation |
+| `fluxq agent allocs --dir D` | the site | allocations asked for and their state |
+| `fluxq agent release --dir D --name A` | the site | gives an allocation back early |
+
+#### Try all of it on one machine
+
+In the devcontainer, with a four-node Flux test instance standing in for the
+site. Plain HTTP is allowed here only because everything is on loopback.
+
+```bash
+make build
+flux start --test-size=4                  # a shell inside a 4-node instance; run the rest there
+
+export FLUXQ_KEY=/tmp/fq/user.key S='--server http://127.0.0.1:8099'
+./bin/fluxq key generate --out $FLUXQ_KEY                 # copy the "public key:" value
+PUB='ed25519:...'
+
+./bin/fluxq serve --owner-key "$PUB" --insecure-http --addr 127.0.0.1:8099 \
+    --public-url http://127.0.0.1:8099 --queue sqlite --dsn /tmp/fq/q.db \
+    --heartbeat 2s --matcher foldmatch --feasibility matchbox &
+
+./bin/fluxq enroll $S --cluster hazel --manager flux --allocations      # copy the fqe1... token
+./bin/fluxq agent init --dir /tmp/fq/agent --token 'fqe1...' --principal "$PUB" --allow-plain-http
+./bin/fluxq agent run --dir /tmp/fq/agent &
+
+./bin/fluxq agents $S                                     # hazel, shared, ok
+./bin/fluxq submit $S --file examples/job-hostname.json   # the only cluster so far is hazel
+./bin/fluxq jobs $S                                       # COMPLETED on hazel
+
+./bin/fluxq agent alloc --dir /tmp/fq/agent --nodes 2 --time 5m
+./bin/fluxq agent allocs --dir /tmp/fq/agent              # a1  hazel.a1  active
+./bin/fluxq satisfy $S --file examples/job-hostname.json  # hazel.a1 3.00, hazel 0.75
+./bin/fluxq submit $S --file examples/job-hostname.json   # goes to hazel.a1: owned and free comes first
+
+kill %2                                                   # stop the agent; wait three heartbeats (6s)
+./bin/fluxq agents $S                                     # offline: no heartbeat for 8s
+./bin/fluxq satisfy $S --file examples/job-hostname.json  # both clusters offline, nothing free
+./bin/fluxq submit $S --file examples/job-hostname.json   # accepted; waits until a cluster is back
+./bin/fluxq agent run --dir /tmp/fq/agent &               # one heartbeat and it is back
+./bin/fluxq jobs $S                                       # the waiting job has run
+
+./bin/fluxq agent release --dir /tmp/fq/agent --name a1   # hazel.a1 leaves the fleet
+./bin/fluxq agent revoke $S --id agt_...                  # id from `fluxq agents`
+```
+
+What each side trusts:
+
+- **The site trusts your key, not the control plane.** `--principal` is given
+  at the site and stored in `policy.json`. The agent runs only jobspecs signed
+  by a listed key, at most as many times as the signature allows, and only
+  within the limits in that file. A missing limit denies.
+- **The control plane trusts the agent's key.** The agent makes its key at
+  `init`; the enrollment token is spent registering it and is never used again.
+  `fluxq agent revoke --id ...` cuts an agent off.
+- **Agents pin the control plane's TLS key**, carried in the enrollment token,
+  so a self-signed server is fine and a proxy in between is not.
+- **A signed request is good once, for one server.** The signature covers the
+  method, the host it was sent to, the path, a timestamp, a nonce and the
+  body, so a captured request cannot be replayed, changed, or presented to
+  another control plane that trusts the same key. `--public-url` is how the
+  server knows its own name: it accepts only requests signed for that host,
+  so clients must use that address (a proxy in front may rewrite the `Host`
+  header freely). Without `--public-url` the server cannot tell a request
+  meant for another control plane from one meant for it, and `serve` says so
+  at startup. The client will not send a signed request over plain HTTP
+  except to localhost, and never follows a redirect.
+- **Nothing is read from a stranger, and nothing is remembered about one.**
+  The control plane reads a request body only after the caller has named a key
+  it knows and sent whole signature headers with a current timestamp; the one
+  exception is agent registration, which is capped at 64 KB and, without a
+  live token, leaves no nonce and no audit record behind.
+- **Neither side trusts the other's text or volume.** Text an agent reports
+  (job ids, failure details, limits) is stripped of control characters and
+  bounded before it is stored or shown, and a resource graph carrying such
+  text is refused. One sync takes at most 1024 messages and an agent may
+  report at most 64 allocations; an allocation's cluster name can never be
+  given to another agent. The agent holds the control plane to the same
+  standard: it checks the ids in the registration answer (`agent init
+  --cluster NAME` also checks the cluster name), refuses a sequence number far
+  ahead of the last, stops taking messages while 4096 answers are
+  unacknowledged, and cleans anything it logs.
+- **Site policy judges the job Flux will run.** A job for a shared queue must
+  ask for its resources as nodes; one that names bare slots or cores is
+  refused, since `max_nodes` could not be held to it. A jobspec that two JSON
+  readers could understand differently (the same key twice in one object, or
+  keys that differ only by case, such as `count` and `Count`) is refused, and
+  a duration or count too large to represent counts as too large, never as
+  small.
+- **The enrollment token is a secret until it is spent.** Pass it as
+  `$FLUXQ_ENROLL_TOKEN`, not `--token`: other users on a login node can read a
+  command line.
+
+Nothing stands in for Flux in the tests. The site agent and CLI tests start a
+real Flux instance each (`flux start --test-size=N`, see `internal/fluxtest`)
+and check what happened by asking it; `make flux-test` runs them, and without
+`flux` on the PATH they are skipped. `make agent-e2e` runs all of this for real inside a Flux instance (the real
+binary, TLS with a pinned self-signed key, a signed job completing in Flux, a
+control-plane restart, revocation, and each refusal above); CI runs it on
+every pull request.
+
+**Shared or owned.** fluxq models two kinds of resource differently:
+
+- A cluster enrolled without `--owned` is a **shared queue**, which fluxq can
+  reach and does not control. It checks that a job could run there and offers
+  it; the site's scheduler decides when. No allocations are kept for it here,
+  because they would only drift from what the site is really doing.
+- A cluster enrolled with `--owned` is an **allocation you hold** (the agent
+  runs inside it: a `flux alloc`, a cloud cluster you started). fluxq models
+  it exactly: it allocates from it, knows when it is full without asking, and
+  ranks it ahead of any shared queue while it has room.
+
+**You sign the job, the scheduler picks the cluster.** `fluxq submit` signs
+the jobspec with your key wherever you run it (your laptop, a login node), and
+that says nothing about where the job runs: the control plane places it on the
+best cluster that trusts your key, and moves it if that cluster declines it,
+goes offline, or loses it. `--site a,b` limits it to clusters you name, and it
+then waits for those rather than move. Each site runs a given signature at most
+once, but no site can see what another ran, so a copy of an unrestricted
+signature could be run once at each of your sites. For one person running
+their own control plane that is the right trade; use `--site` when it is not.
+
+**Getting an allocation from the site.** You do not need a second enrollment
+to turn part of a shared site into resources of your own. Enroll the site with
+`--allocations`, then run `fluxq agent alloc` on the site (step 6 above).
+
+The request goes through the site's own queue like any batch job. When the site
+starts it, the agent already running there reports it, and it joins the fleet as
+an owned cluster named `<site>.<name>` (`hazel.a1`): modelled exactly, ranked
+first while it has room, and reached through the same agent and key. Jobs sent
+to it run in the allocation's own Flux instance, not the site queue. A job that
+would outlive the allocation is not started in it, and when the allocation ends
+it leaves the fleet and any job still inside is planned again. A job signed for
+the site (`--site hazel`) may run in the site's allocations too.
+
+The agent may decline an offer (`policy`, `over_limit`, `untrusted`, ...). A job
+declined by every site it was signed for fails with the last reason.
+
+**A site that stops pulling is offline.** The control plane only knows what
+an agent last told it. When an agent misses three heartbeats (`serve
+--offline-after`), its cluster and every allocation reached through it are
+treated as gone: `fluxq agents` and `fluxq satisfy` show `offline: no heartbeat
+for ...`, their free nodes are not counted, they rank after every cluster that
+is reporting, and nothing new is sent or signed for them. A job that can only
+go there waits and says so. One heartbeat brings the cluster back. Jobs already
+at the site are left alone until eight heartbeats pass (`--lost-after`); then
+they are planned again, and if the agent returns it is told to cancel the
+copies it still has. Raise `--lost-after` if your agents may be down longer
+than that while their jobs keep running.
+
+The agent asks for work with a plain request every heartbeat and nothing is
+held open (`fluxq agent run --long-poll` opts into held requests, bounded by one
+heartbeat, when offers must arrive within the second).
+
+### Choosing the match engines
+
+Matching is two questions, and each can be given to a different engine:
+
+```bash
+./bin/fluxq serve --matcher foldmatch                        # one engine for both
+./bin/fluxq serve --matcher foldmatch --feasibility matchbox # one for each
+```
+
+| | answers | engines |
+|---|---|---|
+| `--feasibility` | where *could* this job run, across everything reachable | `matchbox[:quotient\|twostage\|exhaustive]`, or any of the below |
+| `--matcher` | allocate it *exactly here*, on clusters that are owned | `sim` (dev double), `fluxion` (`-tags fluxion`), `foldmatch` |
+
+[foldmatch](https://github.com/converged-computing/foldmatch) matches by
+Fluxion's rules on a folded graph, in pure Go.
+[matchbox](https://github.com/converged-computing/matchbox) answers feasibility
+only, for node shapes across the whole fleet at once. With no flags the engine is
+Fluxion when it is compiled in and the dev double otherwise. Every engine and
+pairing runs the same tests (`pkg/matcher/engines_test.go`), which include
+agreeing with each other, and with real Fluxion under `make fluxion-test`.
+
 ### The Jobspec
 
 We are using the Flux v1 jobspec (RFC 25) with an added block requires for subsystems.
@@ -248,7 +477,7 @@ out of it.
 ## Concepts
 
 - **Fleet & JGF graphs.** Each cluster is a set of flux-sched resource graphs — countable containment plus descriptive capability trees like software or network.
-- **Matcher.** Checks which clusters can satisfy every requested subsystem, then allocates the countable ones on the chosen cluster; Fluxion for real, a pure-Go double offline.
+- **Matcher.** Checks which clusters can satisfy every requested subsystem (feasibility), then allocates the countable ones on the chosen cluster when it is one we own (placement). The two are separate engines behind one seam: Fluxion, foldmatch, matchbox, or a pure-Go double offline.
 - **Scoring.** Among feasible clusters, prefers the best fit and breaks ties randomly.
 - **Policies.** Decide queue order — first-come-first-served, or backfill so a blocked job doesn't hold up smaller ones.
 - **Queue.** In-memory by default, or durable via SQLite/Postgres.
@@ -304,8 +533,11 @@ Follow the numbers against the commands in §1.
 
 > recommended
 
-`.devcontainer/` builds on `vanessa/fluxion-quantum`, which has flux-sched
-prebuilt at `/opt/flux-sched` (plus Postgres for the durable queue). Open the
+`.devcontainer/` builds on `ghcr.io/converged-computing/fluxq-base`
+(`Dockerfile.base`, built with `make base-image`), which has a pinned release
+of flux-sched prebuilt at `/opt/flux-sched` (plus Postgres for the durable
+queue). The image tag, `REAPI_BINDINGS` in the Makefile and `go.mod` name the
+same flux-sched release and move together. Open the
 repo in it — VS Code “Reopen in Container”, or `devcontainer up
 --workspace-folder .` — then use the Fluxion make targets (the CGO flags for
 `/opt/flux-sched` are baked in):
@@ -313,6 +545,8 @@ repo in it — VS Code “Reopen in Container”, or `devcontainer up
 ```bash
 make fluxion        # build with the REAL Fluxion matcher
 make fluxion-test   # run the whole suite against real reapi (incl. the cross-matcher conformance)
+make flux-test      # site agent + CLI tests, each against a real Flux instance it starts
+make agent-e2e      # hardened control plane + site agent + this container's Flux, end to end
 make fluxion-bench  # real Fluxion match benchmarks
 make run            # serve with real Fluxion selection
 ```
@@ -363,6 +597,7 @@ flux start bash -c '
 These are issues I am logging as I work with reapi:
 
  - [InitContext](https://github.com/flux-framework/flux-sched/issues/1525) cannot extend beyond one process due to string interner. fluxq works around it by running one reapi context per worker subprocess.
+ - `reapi_cli_match_satisfy` reported `sat=false` whenever `errno` was `ENODEV`, without checking its own return code, and `errno` is not reset on success: after one unsatisfiable request a context answered "unsatisfiable" (rc 0, sat false) to requests that match. A CPU-only cluster stayed infeasible for good after the first job that did not fit it. **Fixed upstream** in flux-sched v0.53.0 ([#1522](https://github.com/flux-framework/flux-sched/pull/1522)); v0.55.0 ([#1526](https://github.com/flux-framework/flux-sched/pull/1526)) then dropped the `sat` parameter. fluxq is pinned to flux-sched v0.58.0 (`REAPI_BINDINGS` in the Makefile, `go.mod`, and `FLUX_SCHED_VERSION` in `Dockerfile.base`, which must move together) and reads that return code: 0 satisfiable, 1 not, -1 an error (`pkg/matcher/fluxion_worker.go`).
  - The traverser requires a containment subsystem, so every subsystem graph fluxq loads carries a containment backbone (its resource types are the subsystem's, but the structural subsystem is `containment`).
 
 ## License

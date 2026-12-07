@@ -12,7 +12,13 @@
 // selection is "containment matches AND every requested subsystem satisfies".
 package jobspec
 
-import "time"
+import (
+	"math"
+	"time"
+)
+
+// maxDurationS is the longest duration, in seconds, a time.Duration can hold.
+const maxDurationS = float64(math.MaxInt64 / int64(time.Second))
 
 // Resource is a Flux jobspec resource vertex (RFC 14/25): a type, a count, an
 // optional slot label, and nested children. Subsystem matching is by TYPE — a
@@ -83,7 +89,16 @@ func (j Jobspec) Command() []string {
 func (j Jobspec) Duration() time.Duration {
 	if j.Attributes != nil {
 		if v, ok := numAttr(j.Attributes.System["duration"]); ok {
-			return time.Duration(v) * time.Second
+			// Saturate instead of wrapping: a duration too large for a
+			// time.Duration must still read as "very long", never as a
+			// small number that passes a walltime limit.
+			switch {
+			case v != v || v <= 0:
+				return 0
+			case v >= maxDurationS:
+				return time.Duration(math.MaxInt64)
+			}
+			return time.Duration(v * float64(time.Second))
 		}
 	}
 	return 0
@@ -99,6 +114,23 @@ func numAttr(v any) (float64, bool) {
 	return 0, false
 }
 
+// satMul and satAdd multiply and add non-negative counts, stopping at the
+// largest int instead of wrapping: a request too big to count must read as
+// huge, not as small.
+func satMul(a, b int) int {
+	if a > 0 && b > math.MaxInt/a {
+		return math.MaxInt
+	}
+	return a * b
+}
+
+func satAdd(a, b int) int {
+	if a > math.MaxInt-b {
+		return math.MaxInt
+	}
+	return a + b
+}
+
 // counts walks the containment resource tree. Resources under a `node` are
 // counted per-node; if no node type appears the whole request is treated as a
 // single node.
@@ -110,14 +142,14 @@ func (j Jobspec) counts() (nodes, coresPerNode, gpusPerNode, memPerNode int) {
 			if c <= 0 {
 				c = 1
 			}
-			m := mult * c
+			m := satMul(mult, c)
 			switch r.Type {
 			case "core":
-				acc[0] += m
+				acc[0] = satAdd(acc[0], m)
 			case "gpu":
-				acc[1] += m
+				acc[1] = satAdd(acc[1], m)
 			case "memory":
-				acc[2] += m
+				acc[2] = satAdd(acc[2], m)
 			}
 			perNode(r.With, m, acc)
 		}
@@ -130,10 +162,10 @@ func (j Jobspec) counts() (nodes, coresPerNode, gpusPerNode, memPerNode int) {
 			if c <= 0 {
 				c = 1
 			}
-			m := mult * c
+			m := satMul(mult, c)
 			if r.Type == "node" {
 				found = true
-				nodes += m
+				nodes = satAdd(nodes, m)
 				var acc [3]int
 				perNode(r.With, 1, &acc)
 				if acc[0] > coresPerNode {

@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/converged-computing/fluxq/pkg/identity"
 	"github.com/converged-computing/fluxq/pkg/jobspec"
 )
 
@@ -24,9 +25,37 @@ const (
 	Running     State = "RUNNING"     // remote manager reports running
 	Completed   State = "COMPLETED"
 	Failed      State = "FAILED"
+
+	// Pull-model states. A cluster behind a site agent is never told to run
+	// something; it is OFFERED the work and answers.
+	Offered   State = "OFFERED"   // offer queued for the site agent, not yet answered
+	Pending   State = "PENDING"   // accepted, waiting in the site's own queue
+	Cancelled State = "CANCELLED" // stopped on request
+
+	// Rejected and Lost describe one ATTEMPT, not the job: a driver reports
+	// them from Status and the manager answers by replanning (a new attempt
+	// elsewhere) or, at the attempt limit, failing the job. A job is never
+	// stored in either state.
+	Rejected State = "REJECTED" // the site declined, or the offer expired unanswered
+	Lost     State = "LOST"     // the site agent stopped reporting on work it held
 )
 
-func (s State) Terminal() bool { return s == Completed || s == Failed }
+func (s State) Terminal() bool { return s == Completed || s == Failed || s == Cancelled }
+
+// InFlight reports a matched job that has not finished: what the monitor loop
+// has to keep watching.
+func (s State) InFlight() bool {
+	switch s {
+	case Matched, Dispatching, Offered, Pending, Running:
+		return true
+	}
+	return false
+}
+
+// InFlightStates lists the states InFlight accepts, for SQL backends.
+func InFlightStates() []string {
+	return []string{string(Matched), string(Dispatching), string(Offered), string(Pending), string(Running)}
+}
 
 // Job is the tracked unit. It threads together the agnostic intent, the match
 // result, and the native remote handle so one record answers "where is it and
@@ -36,6 +65,11 @@ type Job struct {
 	Spec        jobspec.Jobspec
 	State       State
 	SubmittedAt time.Time
+
+	// Signed is the user's signature over the jobspec, when the job was
+	// submitted signed. Spec is parsed from it for scheduling; a site agent is
+	// sent Signed itself and trusts nothing else.
+	Signed *identity.SignedJobspec `json:",omitempty"`
 
 	// filled after a match
 	AllocID   string
@@ -60,6 +94,15 @@ type Job struct {
 	// Reschedules counts wrong-target hand-backs to scheduling (cancel+free+
 	// re-select). Bounded so a job can't bounce between clusters forever.
 	Reschedules int `json:",omitempty"`
+	// Declined lists clusters this job has already been handed back from
+	// (rejected, lost, or wrong target). They are not tried again.
+	Declined []string `json:",omitempty"`
+	// StatementID is the id inside Signed, kept beside it so a repeated
+	// submission of the same signature can be recognized.
+	StatementID string `json:",omitempty"`
+	// Sites, when set, are the only clusters this job may be placed on. It
+	// comes from the signed statement, where the user bound the job to them.
+	Sites []string `json:"sites,omitempty"`
 
 	UpdatedAt time.Time
 }
@@ -125,8 +168,6 @@ func (m *Memory) Provisional() []Job {
 	return m.filter(func(j Job) bool { return j.State == Submitted })
 }
 func (m *Memory) Active() []Job {
-	return m.filter(func(j Job) bool {
-		return j.State == Matched || j.State == Dispatching || j.State == Running
-	})
+	return m.filter(func(j Job) bool { return j.State.InFlight() })
 }
 func (m *Memory) All() []Job { return m.filter(func(Job) bool { return true }) }

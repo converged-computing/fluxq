@@ -1,0 +1,70 @@
+# The base image fluxq builds and tests on: flux-core, a pinned release of
+# Fluxion (flux-sched) built in-tree at /opt/flux-sched, and Go.
+#
+# CI (.github/workflows/fluxion.yaml), the release image (Dockerfile) and the
+# default devcontainer all start FROM this image by its pinned tag. Build and
+# push it whenever the flux-sched pin moves:
+#
+#   make base-image                      # builds $(FLUXQ_BASE_IMAGE)
+#   docker push ghcr.io/converged-computing/fluxq-base:flux-sched-0.58.0
+#
+# No file from the repository is copied in, so it can be built with no context.
+FROM fluxrm/flux-core:bookworm
+
+LABEL org.opencontainers.image.source=https://github.com/converged-computing/fluxq
+LABEL org.opencontainers.image.description="fluxq base: flux-core, flux-sched (pinned) at /opt/flux-sched, Go"
+
+# The flux-sched release to build, and the commit that tag points at. The Go
+# bindings in go.mod (REAPI_BINDINGS in the Makefile) MUST be pinned to this
+# same commit: cgo compiles those bindings against these headers. Bump these
+# two ARGs, REAPI_BINDINGS, go.mod and the image tag together.
+ARG FLUX_SCHED_VERSION=0.58.0
+ARG FLUX_SCHED_COMMIT=7f579376e70644f8f4dd3dbc0814b73fe740e9ad
+ARG GO_VERSION=1.26.10
+ARG CMAKE_VERSION=3.26.4
+
+USER root
+
+# Build requirements of flux-sched beyond what the flux-core image carries.
+RUN apt-get update \
+ && apt-get -qq install -y --no-install-recommends \
+        ca-certificates \
+        curl \
+        git \
+        libboost-filesystem-dev \
+        libboost-graph-dev \
+        libboost-regex-dev \
+        libboost-system-dev \
+        libczmq-dev \
+        libedit-dev \
+        libyaml-cpp-dev \
+        ninja-build \
+        python3-yaml \
+        sqlite3 \
+ && rm -rf /var/lib/apt/lists/*
+
+RUN curl -fsSL https://github.com/Kitware/CMake/releases/download/v${CMAKE_VERSION}/cmake-${CMAKE_VERSION}-linux-$(uname -m).sh -o /tmp/cmake.sh \
+ && bash /tmp/cmake.sh --prefix=/usr/local --skip-license \
+ && rm /tmp/cmake.sh
+
+# Fluxion, built in-tree: libresource, libjobspec_conv and libreapi_cli are
+# what `make fluxion` links (-tags fluxion). A full clone, because the build
+# reads its version from the tags. The checkout is checked against the pinned
+# commit, so a moved tag fails the build instead of changing what is linked.
+RUN git clone https://github.com/flux-framework/flux-sched /opt/flux-sched \
+ && git -C /opt/flux-sched checkout -q v${FLUX_SCHED_VERSION} \
+ && test "$(git -C /opt/flux-sched rev-parse HEAD)" = "${FLUX_SCHED_COMMIT}" \
+ && cmake -S /opt/flux-sched -B /opt/flux-sched -DCMAKE_BUILD_TYPE=Release \
+ && cmake --build /opt/flux-sched -j "$(nproc)" \
+ && test -f /opt/flux-sched/resource/reapi/bindings/libreapi_cli.so \
+ && test -f /opt/flux-sched/resource/libresource.a \
+ && test -f /opt/flux-sched/resource/libjobspec/libjobspec_conv.a
+
+RUN curl -fsSL https://go.dev/dl/go${GO_VERSION}.linux-$(dpkg --print-architecture).tar.gz | tar -C /usr/local -xz
+
+ENV FLUX_SCHED_VERSION=${FLUX_SCHED_VERSION} \
+    PATH=$PATH:/usr/local/go/bin \
+    GOFLAGS=-buildvcs=false \
+    LD_LIBRARY_PATH=/usr/lib:/usr/local/lib:/opt/flux-sched/resource:/opt/flux-sched/resource/reapi/bindings:/opt/flux-sched/resource/libjobspec
+
+RUN go version && flux version

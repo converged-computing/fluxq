@@ -1,0 +1,559 @@
+package main
+
+// These tests run the commands a person types, in the order the README gives
+// them, against a control plane started the way `fluxq serve` starts it. The
+// site's scheduler is a real Flux instance started for the test.
+
+import (
+	"encoding/json"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/converged-computing/fluxq/internal/fluxtest"
+	"github.com/converged-computing/fluxq/pkg/graph"
+	"github.com/converged-computing/fluxq/pkg/identity"
+	"github.com/converged-computing/fluxq/pkg/siteagent"
+)
+
+const hostnameJob = `{"version":1,
+ "resources":[{"type":"node","count":1,"with":[{"type":"slot","count":1,"label":"default","with":[{"type":"core","count":1}]}]}],
+ "tasks":[{"command":["hostname"],"slot":"default","count":{"per_slot":1}}],
+ "attributes":{"system":{"duration":60,"job":{"name":"hostname"}}}}`
+
+// run calls one command and returns what it printed.
+func run(t *testing.T, cmd func([]string) error, args ...string) (string, error) {
+	t.Helper()
+	old := os.Stdout
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.Stdout = w
+	out := make(chan string)
+	go func() {
+		blob, _ := io.ReadAll(r)
+		out <- string(blob)
+	}()
+	err = cmd(args)
+	w.Close()
+	os.Stdout = old
+	return <-out, err
+}
+
+// must is run for a command that has to work.
+func must(t *testing.T, cmd func([]string) error, args ...string) string {
+	t.Helper()
+	out, err := run(t, cmd, args...)
+	if err != nil {
+		t.Fatalf("fluxq %s: %v\n%s", strings.Join(args, " "), err, out)
+	}
+	return out
+}
+
+// eventually retries a check that depends on the server's own loops.
+func eventually(t *testing.T, what string, check func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(30 * time.Second)
+	for !check() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for: %s", what)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+
+func freeAddr(t *testing.T) string {
+	t.Helper()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	return l.Addr().String()
+}
+
+// startServe runs `fluxq serve` with these flags until the test ends.
+func startServe(t *testing.T, args ...string) {
+	t.Helper()
+	done := make(chan struct{})
+	stopped := make(chan error, 1)
+	go func() { stopped <- serve(args, done) }()
+	t.Cleanup(func() {
+		close(done)
+		select {
+		case err := <-stopped:
+			if err != nil {
+				t.Errorf("serve: %v", err)
+			}
+		case <-time.After(15 * time.Second):
+			t.Error("serve did not shut down")
+		}
+	})
+	select {
+	case err := <-stopped:
+		t.Fatalf("serve exited at once: %v", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+}
+
+func waitHealthy(t *testing.T, client *http.Client, url string) {
+	t.Helper()
+	eventually(t, "the control plane to answer", func() bool {
+		resp, err := client.Get(url + "/healthz")
+		if err != nil {
+			return false
+		}
+		resp.Body.Close()
+		return resp.StatusCode == http.StatusOK
+	})
+}
+
+func writeFile(t *testing.T, path, content string) string {
+	t.Helper()
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+// isolate points every setting the client reads at this test's own directory.
+func isolate(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	t.Setenv("HOME", dir)
+	for _, k := range []string{"FLUXQ_KEY", "FLUXQ_PIN", "FLUXQ_CACERT", "FLUXQ_SECRET", "FLUXQ_ENROLL_TOKEN", "FLUX_URI"} {
+		t.Setenv(k, "")
+	}
+	return dir
+}
+
+// The whole hardened path as the README walks it: key, serve with TLS, enroll,
+// agent init and run, signed submit, an allocation, revoke.
+func TestHardenedWalkthrough(t *testing.T) {
+	dir := isolate(t)
+	// The site is a real Flux instance. The agent commands below find it the
+	// way an agent on a login node does: through the flux on the PATH.
+	site := fluxtest.Start(t, 4)
+	t.Setenv("FLUX_URI", site.URI)
+	var err error
+
+	// 1. The user's key.
+	keyPath := filepath.Join(dir, "keys", "user.key")
+	out := must(t, runKey, "generate", "--out", keyPath)
+	pub := regexp.MustCompile(`ed25519:\S+`).FindString(out)
+	if pub == "" || !strings.Contains(out, "key id:") {
+		t.Fatalf("key generate must print the public key:\n%s", out)
+	}
+	if _, err := run(t, runKey, "generate", "--out", keyPath); err == nil {
+		t.Fatal("key generate must never overwrite a key")
+	}
+	if info, err := os.Stat(keyPath); err != nil || info.Mode().Perm() != 0o600 {
+		t.Fatalf("the user key must be 0600: %v", err)
+	}
+	t.Setenv("FLUXQ_KEY", keyPath)
+
+	// 2. The control plane, for that key, on a self-signed certificate.
+	addr := freeAddr(t)
+	url := "https://" + addr
+	tlsDir := filepath.Join(dir, "tls")
+	startServe(t, "--owner-key", pub, "--tls-auto", tlsDir, "--public-url", url, "--addr", addr,
+		"--queue", "sqlite", "--dsn", "file:"+filepath.Join(dir, "q.db")+"?_txlock=immediate",
+		"--heartbeat", "1s", "--matcher", "sim")
+	var pin string
+	eventually(t, "the TLS certificate", func() bool {
+		pin, err = identity.PinOfFile(filepath.Join(tlsDir, "tls.crt"))
+		return err == nil
+	})
+	t.Setenv("FLUXQ_PIN", pin)
+	client, err := apiClient()
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitHealthy(t, client, url)
+	S := []string{"--server", url}
+
+	// Without the pin the self-signed server is not trusted; without the key
+	// it does not answer.
+	t.Setenv("FLUXQ_PIN", "")
+	if _, err := run(t, runAgents, S...); err == nil {
+		t.Fatal("a self-signed control plane must not be trusted without its pin")
+	}
+	t.Setenv("FLUXQ_PIN", pin)
+	t.Setenv("FLUXQ_KEY", "")
+	if _, err := run(t, runAgents, S...); err == nil || !strings.Contains(err.Error(), "401") {
+		t.Fatalf("a hardened control plane must refuse an unsigned client: %v", err)
+	}
+	t.Setenv("FLUXQ_KEY", keyPath)
+
+	// 3. Invite the site.
+	if _, err := run(t, runEnroll, S...); err == nil {
+		t.Error("enroll needs a cluster name")
+	}
+	out = must(t, runEnroll, append(S, "--cluster", "hazel", "--manager", "flux", "--allocations")...)
+	token := regexp.MustCompile(`fqe1\.[A-Za-z0-9_-]+`).FindString(out)
+	if token == "" {
+		t.Fatalf("enroll must print a token:\n%s", out)
+	}
+
+	// 4. On the site.
+	agentDir := filepath.Join(dir, "agent")
+	if _, err := run(t, runAgent, "init", "--dir", agentDir, "--token", token); err == nil {
+		t.Error("agent init needs the principal")
+	}
+	out = must(t, runAgent, "init", "--dir", agentDir, "--token", token, "--principal", pub)
+	if !strings.Contains(out, `cluster "hazel"`) || !strings.Contains(out, "policy.json") {
+		t.Fatalf("agent init:\n%s", out)
+	}
+	cfg, err := siteagent.ReadConfig(agentDir)
+	if err != nil || cfg.Pin != pin || cfg.URL != url {
+		t.Fatalf("the agent must have taken the URL and the pin from the token: %+v %v", cfg, err)
+	}
+	if _, err := run(t, runAgent, "init", "--dir", filepath.Join(dir, "again"), "--token", token, "--principal", pub); err == nil {
+		t.Fatal("an enrollment token must work once")
+	}
+	must(t, runAgent, "run", "--dir", agentDir, "--once")
+
+	// 5. Back on the user's machine.
+	out = must(t, runAgents, S...)
+	if !strings.Contains(out, "hazel") || !strings.Contains(out, cfg.Agent) || !strings.Contains(out, "ok") {
+		t.Fatalf("agents must list hazel as ok:\n%s", out)
+	}
+	if out := must(t, clusterList, S...); !strings.Contains(out, "hazel") || !strings.Contains(out, "agent") {
+		t.Fatalf("the site must be in the fleet, dispatched through its agent:\n%s", out)
+	}
+	jobFile := writeFile(t, filepath.Join(dir, "job.json"), hostnameJob)
+	if out := must(t, runSatisfy, append(S, "--file", jobFile)...); !strings.Contains(out, "hazel") {
+		t.Fatalf("satisfy must offer hazel:\n%s", out)
+	}
+	out = must(t, runSubmit, append(S, "--file", jobFile)...)
+	id := regexp.MustCompile(`job-\d+`).FindString(out)
+	if id == "" {
+		t.Fatalf("submit must print the job id:\n%s", out)
+	}
+
+	// The agent collects the offer and hands the signed jobspec to flux,
+	// which runs it.
+	eventually(t, "the job to reach the site's scheduler", func() bool {
+		must(t, runAgent, "run", "--dir", agentDir, "--once")
+		return len(site.Jobs()) > 0
+	})
+	inFlux := site.Jobs()[0]
+	var held struct {
+		Tasks      []struct{ Command []string }
+		Attributes struct {
+			User struct {
+				Fluxq struct{ Work string }
+			}
+		}
+	}
+	if err := json.Unmarshal(site.Jobspec(inFlux.ID), &held); err != nil || len(held.Tasks) != 1 ||
+		strings.Join(held.Tasks[0].Command, " ") != "hostname" || held.Attributes.User.Fluxq.Work != id {
+		t.Fatalf("flux was not given the signed job, tagged with its work id:\n%s", site.Jobspec(inFlux.ID))
+	}
+	if res := site.WaitResult(inFlux.ID); res != "COMPLETED" {
+		t.Fatalf("the job ended %s in flux", res)
+	}
+	eventually(t, "the job to be reported complete", func() bool {
+		must(t, runAgent, "run", "--dir", agentDir, "--once")
+		return strings.Contains(must(t, runJobs, S...), "COMPLETED")
+	})
+	if out := must(t, runJob, append(S, id)...); !strings.Contains(out, "hazel") {
+		t.Errorf("job %s must say where it ran:\n%s", id, out)
+	}
+	if _, err := run(t, runLog, append(S, id)...); err == nil {
+		t.Error("logs stay at the site; asking for them must say so")
+	}
+
+	// 6. An allocation made at the site joins the fleet as a cluster of its own.
+	out = must(t, runAgent, "alloc", "--dir", agentDir, "--nodes", "2", "--time", "5m")
+	batch := site.WaitCount(2)[1] // the allocation is a batch job at the site
+	if batch.Name != "fluxq-a1" || !strings.Contains(out, batch.ID) || !strings.Contains(out, "hazel.a1") {
+		t.Fatalf("agent alloc should name the site's batch job %+v:\n%s", batch, out)
+	}
+	site.WaitState(batch.ID, "RUN")
+	if out := must(t, runAgent, "allocs", "--dir", agentDir); !strings.Contains(out, "hazel.a1") || !strings.Contains(out, "active") {
+		t.Fatalf("agent allocs:\n%s", out)
+	}
+	eventually(t, "the allocation to join the fleet", func() bool {
+		must(t, runAgent, "run", "--dir", agentDir, "--once")
+		return strings.Contains(must(t, clusterList, S...), "hazel.a1")
+	})
+	if out := must(t, runAgents, S...); !strings.Contains(out, "hazel.a1") {
+		t.Errorf("agents must list the allocation under its agent:\n%s", out)
+	}
+	must(t, runAgent, "release", "--dir", agentDir, "--name", "a1")
+	if res := site.WaitResult(batch.ID); res != "CANCELED" {
+		t.Errorf("releasing the allocation should end its batch job; it ended %s", res)
+	}
+	if _, err := run(t, runAgent, "release", "--dir", agentDir, "--name", "a1"); err == nil {
+		t.Error("releasing an allocation twice must be an error")
+	}
+	eventually(t, "the released allocation to leave the fleet", func() bool {
+		must(t, runAgent, "run", "--dir", agentDir, "--once")
+		return !strings.Contains(must(t, clusterList, S...), "hazel.a1")
+	})
+
+	if out := must(t, runCancel, append(S, "all")...); !strings.Contains(out, "cancelled") {
+		t.Errorf("cancel all:\n%s", out)
+	}
+
+	// A signed request is never sent in the clear to another machine.
+	if _, err := run(t, runAgents, "--server", "http://control.example.org:8080"); err == nil || !strings.Contains(err.Error(), "plain http") {
+		t.Errorf("a signed request over plain http to a remote host must be refused, got %v", err)
+	}
+
+	// 7. Cut the agent off.
+	if _, err := run(t, runAgent, "revoke"); err == nil {
+		t.Error("agent revoke needs an id")
+	}
+	must(t, runAgent, append([]string{"revoke"}, append(S, "--id", cfg.Agent)...)...)
+	if _, err := run(t, runAgent, "run", "--dir", agentDir, "--once"); err == nil {
+		t.Fatal("a revoked agent must be refused")
+	}
+	if out := must(t, clusterList, S...); strings.Contains(out, "hazel") {
+		t.Errorf("a revoked agent's cluster must leave the fleet:\n%s", out)
+	}
+	if out := must(t, runAgents, S...); !strings.Contains(out, "revoked") {
+		t.Errorf("a revoked agent stays listed, as revoked:\n%s", out)
+	}
+}
+
+// The open prototype server, driven through the cluster and job commands.
+func TestOpenServerWalkthrough(t *testing.T) {
+	dir := isolate(t)
+	addr := freeAddr(t)
+	url := "http://" + addr
+	startServe(t, "--dev", "--addr", addr, "--matcher", "sim")
+	waitHealthy(t, http.DefaultClient, url)
+	S := []string{"--server", url}
+
+	if out := must(t, runManagers, S...); !strings.Contains(out, "flux-operator") {
+		t.Fatalf("managers:\n%s", out)
+	}
+	if out := must(t, clusterList, S...); !strings.Contains(out, "no clusters") {
+		t.Fatalf("an empty fleet:\n%s", out)
+	}
+	if _, err := run(t, runCluster, append([]string{"register"}, S...)...); err == nil {
+		t.Error("cluster register needs a name and a manager")
+	}
+	out := must(t, runCluster, append([]string{"register", "--name", "alpha", "--manager", "flux-operator"}, S...)...)
+	m := regexp.MustCompile(`secret: (\S+)`).FindStringSubmatch(out)
+	if m == nil || !strings.Contains(out, "the cluster is empty") {
+		t.Fatalf("cluster register must print the secret:\n%s", out)
+	}
+	secret := m[1]
+
+	g := graph.BuildContainment("alpha", graph.FluxOperator, "flux-operator://alpha", []graph.NodeSpec{{Count: 3, Cores: 8}}, nil)
+	raw, err := g.JSON()
+	if err != nil {
+		t.Fatal(err)
+	}
+	jgf := writeFile(t, filepath.Join(dir, "containment.json"), string(raw))
+	sub := func(args ...string) []string {
+		return append(append([]string{"subsystem"}, args...), S...)
+	}
+	if _, err := run(t, runCluster, sub("register", "--cluster", "alpha", "--file", jgf, "--descriptive=false", "--secret", "wrong")...); err == nil {
+		t.Fatal("a subsystem edit with the wrong secret must be refused")
+	}
+	must(t, runCluster, sub("register", "--cluster", "alpha", "--file", jgf, "--descriptive=false", "--secret", secret)...)
+	// The secret can also come from the environment, and the name from the file.
+	t.Setenv("FLUXQ_SECRET", secret)
+	arch := writeFile(t, filepath.Join(dir, "architecture.json"), string(raw))
+	must(t, runCluster, sub("register", "--cluster", "alpha", "--file", arch)...)
+	if out := must(t, clusterList, S...); !strings.Contains(out, "alpha") || !strings.Contains(out, "architecture") {
+		t.Fatalf("cluster list:\n%s", out)
+	}
+	must(t, runCluster, sub("unregister", "--cluster", "alpha", "--name", "architecture")...)
+	for _, bad := range [][]string{{}, {"nope"}, sub(), sub("nope"), sub("register"), sub("unregister")} {
+		if _, err := run(t, runCluster, bad...); err == nil {
+			t.Errorf("fluxq cluster %v must be a usage error", bad)
+		}
+	}
+
+	jobFile := writeFile(t, filepath.Join(dir, "job.json"), hostnameJob)
+	if out := must(t, runSatisfy, append(S, "--file", jobFile)...); !strings.Contains(out, "alpha") {
+		t.Fatalf("satisfy:\n%s", out)
+	}
+	if _, err := run(t, runSubmit, S...); err == nil {
+		t.Error("submit needs a file")
+	}
+	if _, err := run(t, runSubmit, append(S, "--file", filepath.Join(dir, "missing.json"))...); err == nil {
+		t.Error("submit of a missing file must be an error")
+	}
+	id := regexp.MustCompile(`job-\d+`).FindString(must(t, runSubmit, append(S, "--file", jobFile)...))
+	if id == "" {
+		t.Fatal("submit must print the job id")
+	}
+	eventually(t, "the emulated job to complete", func() bool {
+		return strings.Contains(must(t, runJobs, S...), "COMPLETED")
+	})
+	if out := must(t, runJob, append(S, "--id", id)...); !strings.Contains(out, "alpha") {
+		t.Errorf("job:\n%s", out)
+	}
+	must(t, runLog, append(S, id)...)
+	for name, cmd := range map[string]func([]string) error{"job": runJob, "log": runLog, "cancel": runCancel} {
+		if _, err := run(t, cmd, S...); err == nil {
+			t.Errorf("fluxq %s needs an id", name)
+		}
+		if _, err := run(t, cmd, append(S, "job-9999")...); err == nil {
+			t.Errorf("fluxq %s of an unknown job must be an error", name)
+		}
+	}
+	second := regexp.MustCompile(`job-\d+`).FindString(must(t, runSubmit, append(S, "--file", jobFile)...))
+	if out := must(t, runCancel, append(S, second)...); !strings.Contains(out, second) {
+		t.Errorf("cancel:\n%s", out)
+	}
+	must(t, runCancel, append(S, "all")...)
+
+	// An open server hosts no agents.
+	if _, err := run(t, runEnroll, append(S, "--cluster", "hazel")...); err == nil {
+		t.Error("an open server must not hand out enrollment tokens")
+	}
+	if _, err := run(t, runAgents, S...); err == nil {
+		t.Error("an open server has no agents to list")
+	}
+
+	if _, err := run(t, runCluster, append([]string{"unregister"}, S...)...); err == nil {
+		t.Error("cluster unregister needs a name")
+	}
+	must(t, runCluster, append([]string{"unregister", "--name", "alpha"}, S...)...)
+	if out := must(t, clusterList, S...); strings.Contains(out, "alpha") {
+		t.Errorf("an unregistered cluster must be gone:\n%s", out)
+	}
+	// Nothing is listening here.
+	if _, err := run(t, runJobs, "--server", "http://"+freeAddr(t)); err == nil {
+		t.Error("a server that is not there must be an error")
+	}
+}
+
+func TestAgentCommandUsage(t *testing.T) {
+	isolate(t)
+	empty := t.TempDir()
+	for _, args := range [][]string{
+		{}, {"nope"}, {"init"}, {"run"}, {"alloc"}, {"allocs"}, {"release"}, {"revoke"},
+		{"run", "--dir", empty}, {"alloc", "--dir", empty}, {"allocs", "--dir", empty},
+		{"init", "--dir", empty, "--token", "not-a-token", "--principal", "ed25519:AAAA"},
+	} {
+		if _, err := run(t, runAgent, args...); err == nil {
+			t.Errorf("fluxq agent %v must be an error", args)
+		}
+	}
+	for _, args := range [][]string{{}, {"nope"}} {
+		if _, err := run(t, runKey, args...); err == nil {
+			t.Errorf("fluxq key %v must be an error", args)
+		}
+	}
+	if !contains([]string{"a", "b"}, "b") || contains([]string{"a"}, "b") {
+		t.Error("contains")
+	}
+}
+
+// A key file that others can read stops the client; it is not skipped.
+func TestClientRefusesAnExposedKey(t *testing.T) {
+	dir := isolate(t)
+	if priv, id, err := userKey(); priv != nil || id != "" || err != nil {
+		t.Fatalf("with no key configured the client is unsigned: %v %q %v", priv, id, err)
+	}
+	keyPath := filepath.Join(dir, "user.key")
+	must(t, runKey, "generate", "--out", keyPath)
+	t.Setenv("FLUXQ_KEY", keyPath)
+	if priv, id, err := userKey(); priv == nil || !strings.HasPrefix(id, "k_") || err != nil {
+		t.Fatalf("the key must load: %q %v", id, err)
+	}
+	if err := os.Chmod(keyPath, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := userKey(); err == nil {
+		t.Fatal("a key others can read must be refused")
+	}
+	if _, err := run(t, runJobs, "--server", "http://127.0.0.1:1"); err == nil || !strings.Contains(err.Error(), "user key") {
+		t.Errorf("a command must stop on an exposed key rather than go unsigned: %v", err)
+	}
+	// The default location is used when it exists.
+	t.Setenv("FLUXQ_KEY", "")
+	must(t, runKey, "generate")
+	if priv, _, err := userKey(); priv == nil || err != nil {
+		t.Errorf("a key at the default path must be found: %v", err)
+	}
+	if !strings.HasPrefix(defaultKeyPath(), dir) {
+		t.Errorf("the default key path must be under the home directory: %s", defaultKeyPath())
+	}
+}
+
+func TestBuildMatcher(t *testing.T) {
+	logger := log.New(io.Discard, "", 0)
+	for _, c := range []struct{ placement, feasibility string }{
+		{"sim", ""}, {"sim", "sim"}, {"foldmatch", ""}, {"foldmatch", "matchbox"},
+		{"sim", "matchbox:twostage"}, {"sim", "foldmatch"},
+	} {
+		m, err := buildMatcher(logger, c.placement, c.feasibility)
+		if err != nil || m == nil {
+			t.Errorf("--matcher %q --feasibility %q: %v", c.placement, c.feasibility, err)
+		}
+	}
+	for _, c := range []struct{ placement, feasibility, why string }{
+		{"nope", "", "--matcher"},
+		{"sim", "nope", "--feasibility"},
+		{"matchbox", "", "feasibility only"},
+		{"sim", "matchbox:nope", "--feasibility"},
+	} {
+		if _, err := buildMatcher(logger, c.placement, c.feasibility); err == nil || !strings.Contains(err.Error(), c.why) {
+			t.Errorf("--matcher %q --feasibility %q: want an error about %q, got %v", c.placement, c.feasibility, c.why, err)
+		}
+	}
+}
+
+// Every connection is bounded, and a long poll still fits inside the bounds.
+func TestServerTimeouts(t *testing.T) {
+	for _, hb := range []time.Duration{0, time.Second, 5 * time.Minute} {
+		srv := newHTTPServer(":0", http.NewServeMux(), hb)
+		if srv.ReadHeaderTimeout <= 0 || srv.ReadTimeout <= 0 || srv.IdleTimeout <= 0 || srv.MaxHeaderBytes <= 0 {
+			t.Errorf("heartbeat %s: every timeout must be set: %+v", hb, srv)
+		}
+		if srv.WriteTimeout <= hb {
+			t.Errorf("heartbeat %s: the write timeout (%s) must outlast a long poll", hb, srv.WriteTimeout)
+		}
+		if srv.TLSConfig == nil || srv.TLSConfig.MinVersion < 0x0303 {
+			t.Errorf("heartbeat %s: TLS 1.2 is the floor", hb)
+		}
+	}
+}
+
+func TestServeRefusesUnsafeFlags(t *testing.T) {
+	dir := isolate(t)
+	pub, _, _ := identity.GenerateKey()
+	key := identity.EncodePublic(pub)
+	done := make(chan struct{})
+	close(done)
+	for name, args := range map[string][]string{
+		"hardened without TLS": {"--owner-key", key, "--addr", freeAddr(t), "--matcher", "sim"},
+		"a bad owner key":      {"--owner-key", "nobody", "--insecure-http", "--addr", freeAddr(t), "--matcher", "sim"},
+		"an unknown queue":     {"--queue", "nope", "--matcher", "sim"},
+		"an unknown matcher":   {"--matcher", "nope"},
+		"a missing fleet dir":  {"--fleet", filepath.Join(dir, "missing"), "--addr", freeAddr(t), "--matcher", "sim"},
+	} {
+		if err := serve(args, done); err == nil {
+			t.Errorf("%s: serve must refuse to start", name)
+		}
+	}
+	// The owner key may be given as a file, and plain HTTP only when asked for.
+	keyFile := writeFile(t, filepath.Join(dir, "owner.pub"), key+"\n")
+	if err := serve([]string{"--owner-key", keyFile, "--insecure-http", "--addr", freeAddr(t), "--matcher", "sim"}, done); err != nil {
+		t.Errorf("serve with a key file and --insecure-http: %v", err)
+	}
+	if got := hostsOf("https://control.example.org:8443/x"); fmt.Sprint(got) != "[control.example.org]" {
+		t.Errorf("hostsOf: %v", got)
+	}
+	if got := hostsOf(""); got != nil {
+		t.Errorf("hostsOf of nothing: %v", got)
+	}
+}

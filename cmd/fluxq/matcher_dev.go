@@ -3,15 +3,15 @@
 package main
 
 import (
-	"log"
+	"fmt"
 
-	"github.com/converged-computing/fluxq/pkg/graph"
 	"github.com/converged-computing/fluxq/pkg/matcher"
 )
 
-// newMatcher (default build) returns the OFFLINE DEV DOUBLE. It is not Fluxion.
+// defaultEngine (default build) is the OFFLINE DEV DOUBLE. It is not Fluxion.
 // Build with -tags fluxion in the flux-sched devcontainer to use real Fluxion.
-func newMatcher(logger *log.Logger, f *graph.Fleet) matcher.Matcher {
-	logger.Println("matcher: DEV DOUBLE (not Fluxion) — build -tags fluxion for real Fluxion")
-	return matcher.NewSim(f)
+const defaultEngine = "sim"
+
+func newFluxion() (matcher.Matcher, error) {
+	return nil, fmt.Errorf("fluxion is not compiled in (build with -tags fluxion in the flux-sched devcontainer)")
 }

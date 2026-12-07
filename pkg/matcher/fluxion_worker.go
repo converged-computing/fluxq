@@ -79,13 +79,20 @@ func RunWorkerIfRequested() {
 				_ = out.Encode(wresp{Err: "no context"})
 				continue
 			}
-			sat, _, err := cli.MatchSatisfy(r.Spec)
-			_ = out.Encode(wresp{Sat: sat, Err: errStr(err)})
+			// MatchSatisfy returns 0 when the request can be satisfied, 1
+			// when it cannot, and -1 with an error when the check itself
+			// failed (flux-sched v0.55.0 and later; the bindings are pinned
+			// in the Makefile and go.mod). Not satisfiable is an answer,
+			// not an error: only a failure is reported as one.
+			cli.ClearErrMsg() // the message buffer only ever grows otherwise
+			rc, _, err := cli.MatchSatisfy(r.Spec)
+			_ = out.Encode(wresp{Sat: rc == 0 && err == nil, Err: errStr(err)})
 		case "allocate":
 			if cli == nil {
 				_ = out.Encode(wresp{Err: "no context"})
 				continue
 			}
+			cli.ClearErrMsg()
 			_, allocated, _, _, jobid, err := cli.MatchAllocate(false, r.Spec)
 			_ = out.Encode(wresp{Allocated: allocated, Jobid: jobid, Err: errStr(err)})
 		case "cancel":

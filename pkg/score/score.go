@@ -50,7 +50,18 @@ func (Default) Score(js jobspec.Jobspec, c matcher.Candidate) float64 {
 	if c.FreeNow {
 		free = 0.5
 	}
-	return matched*10 + fit + free
+	return matched*10 + fit + free + ownedFree(c)
+}
+
+// ownedFree puts resources we hold and can start on at once ahead of a queue
+// somebody else runs: there the job waits behind work we cannot see, and here
+// the allocation is already paid for. It outweighs fit and free-now together,
+// and never a matched subsystem.
+func ownedFree(c matcher.Candidate) float64 {
+	if c.Owned && c.FreeNow {
+		return 2
+	}
+	return 0
 }
 
 // FirstFeasible commits to the first feasible cluster (queue/registration
@@ -112,13 +123,18 @@ func RankWithTrace(s Scorer, js jobspec.Jobspec, cands []matcher.Candidate) (
 	for i := range feasible {
 		feasible[i].Score = s.Score(js, feasible[i])
 	}
+	// A cluster we cannot reach right now goes after every one we can,
+	// whatever it scored: its numbers are from before it went quiet.
 	sort.SliceStable(feasible, func(i, j int) bool {
+		if on, off := feasible[i].Offline == "", feasible[j].Offline == ""; on != off {
+			return on
+		}
 		return feasible[i].Score > feasible[j].Score
 	})
 
 	for _, c := range feasible {
 		e := Ranking{Cluster: c.Cluster, Score: c.Score, Matched: c.Matched,
-			FreeNow: c.FreeNow, FreeNodes: c.FreeNodes}
+			FreeNow: c.FreeNow, FreeNodes: c.FreeNodes, Offline: c.Offline}
 		if d, ok := s.(Explainer); ok {
 			e.Terms = d.Explain(js, c)
 		}
@@ -167,6 +183,7 @@ type Ranking struct {
 	Matched   []string           `json:"matched,omitempty"`
 	FreeNow   bool               `json:"free_now"`
 	FreeNodes int                `json:"free_nodes"`
+	Offline   string             `json:"offline,omitempty"` // why nothing can be sent there now
 }
 
 // Rejection is one cluster that could not run the job, and what it lacked.
@@ -201,6 +218,7 @@ func (d Default) Explain(js jobspec.Jobspec, c matcher.Candidate) map[string]flo
 		"matched":  float64(len(c.Matched)) * 10,
 		"fit":      1.0 / float64(1+surplus),
 		"free_now": free,
+		"owned":    ownedFree(c),
 		"surplus":  float64(surplus),
 	}
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -43,6 +44,7 @@ func NewPostgres(ctx context.Context, pool *pgxpool.Pool) (*Postgres, error) {
 func (p *Postgres) Pool() *pgxpool.Pool { return p.pool }
 
 func (p *Postgres) upsert(ctx context.Context, j Job) error {
+	j.UpdatedAt = time.Now().UTC() // as the memory queue does; the column alone is not what readers get
 	b, err := json.Marshal(j)
 	if err != nil {
 		return err
@@ -104,8 +106,7 @@ func (p *Postgres) Provisional() []Job {
 }
 
 func (p *Postgres) Active() []Job {
-	return p.query(`WHERE state = ANY($1)`,
-		[]string{string(Matched), string(Dispatching), string(Running)})
+	return p.query(`WHERE state = ANY($1)`, InFlightStates())
 }
 
 func (p *Postgres) All() []Job { return p.query(``) }

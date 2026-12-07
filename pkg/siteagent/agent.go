@@ -1,0 +1,936 @@
+// Package siteagent is the small service that runs on a login node (or on a
+// provisioned cluster) and stands between the control plane and the site's
+// scheduler.
+//
+// It only ever makes outbound requests. It holds the user's site credentials simply by
+// running as the user, and it is the last check before anything is submitted:
+// work must be signed by a principal named in the local policy file, must not
+// have been used up, and must fit the local limits. The control plane is not
+// trusted for any of that.
+package siteagent
+
+import (
+	"bytes"
+	"crypto/ed25519"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net/http"
+	"os"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/converged-computing/fluxq/pkg/identity"
+	"github.com/converged-computing/fluxq/pkg/protocol"
+)
+
+const Version = "0.1.0"
+
+// Config is what enrollment leaves on disk. None of it is secret.
+type Config struct {
+	URL            string `json:"url"`
+	Pin            string `json:"pin,omitempty"`
+	CAFile         string `json:"ca_file,omitempty"`
+	AllowPlainHTTP bool   `json:"allow_plain_http,omitempty"`
+	Agent          string `json:"agent"`
+	Cluster        string `json:"cluster"`
+	Manager        string `json:"manager"`
+	HeartbeatS     int    `json:"heartbeat_s"`
+	// Scopes is what the owner allowed this agent to do, as told at enrollment.
+	Scopes []string `json:"scopes,omitempty"`
+	// LongPoll asks the control plane to hold each pull open (for at most one
+	// heartbeat interval) until there is something to deliver. Off by default:
+	// a plain pull is a short request on a fixed interval, which is the
+	// easiest thing to reason about and to get past a site's proxies. Turn it
+	// on where offer latency matters, such as many short jobs into an owned
+	// allocation.
+	LongPoll bool `json:"long_poll,omitempty"`
+}
+
+// Transport carries one exchange with the control plane: hand over a batch,
+// get one back. Pull over HTTPS is the implementation here. A bidirectional
+// stream would be another: the batches, sequence numbers and acknowledgements
+// are the same, so nothing above this interface changes. wait > 0 lets the
+// other side hold the exchange open that long for something to deliver.
+type Transport interface {
+	Exchange(out protocol.Batch, wait time.Duration) (protocol.Batch, error)
+}
+
+func (c Config) clientOptions() identity.ClientOptions {
+	return identity.ClientOptions{Pin: c.Pin, CAFile: c.CAFile, AllowPlainHTTP: c.AllowPlainHTTP}
+}
+
+// Files in an agent directory.
+func keyPath(dir string) string    { return filepath.Join(dir, "agent.key") }
+func configPath(dir string) string { return filepath.Join(dir, "config.json") }
+func PolicyPath(dir string) string { return filepath.Join(dir, "policy.json") }
+func statePath(dir string) string  { return filepath.Join(dir, "state.json") }
+
+// entry is one attempt the agent took on.
+type entry struct {
+	Work      string `json:"work"`
+	Attempt   int    `json:"attempt"`
+	Statement string `json:"statement"`
+	Native    string `json:"native,omitempty"`
+	State     string `json:"state"` // "submitting", then protocol.Work*
+	// Alloc is the allocation the job was submitted into; empty is the
+	// site's shared queue.
+	Alloc string `json:"alloc,omitempty"`
+}
+
+func (e entry) over() bool {
+	return e.State == protocol.WorkCompleted || e.State == protocol.WorkFailed || e.State == protocol.WorkCancelled
+}
+
+// used is the agent's memory of one signed statement: which work it belongs
+// to and which attempts have been spent on it. This is what stops a signature
+// being replayed. It is kept until the statement itself has expired.
+type used struct {
+	Work     string    `json:"work"`
+	Attempts []int     `json:"attempts"`
+	NotAfter time.Time `json:"not_after"`
+}
+
+type state struct {
+	SendSeq    uint64              `json:"send_seq"` // last seq we assigned
+	PeerSeq    uint64              `json:"peer_seq"` // highest control-plane seq processed
+	Outbox     []protocol.Envelope `json:"outbox"`   // sent, not yet acknowledged
+	Work       map[string]*entry   `json:"work"`
+	Statements map[string]*used    `json:"statements"`
+}
+
+// Agent is a running site agent.
+type Agent struct {
+	Dir     string
+	Config  Config
+	Backend Backend
+	Logger  *log.Logger
+	Now     func() time.Time
+	HTTP    *http.Client
+	// Transport defaults to signed pull over HTTPS.
+	Transport Transport
+
+	key   ed25519.PrivateKey
+	keyID string
+	st    state
+
+	sliceHash  string // hash of our current graph
+	sliceJSON  []byte
+	sliceKnown string // hash the control plane said it holds
+
+	owned      map[string]*ownedAlloc // allocations held here, by name
+	ownedKnown map[string]string      // name -> graph hash the control plane holds
+}
+
+// ownedAlloc is an allocation as the running agent tracks it.
+type ownedAlloc struct {
+	Allocation
+	state   string // protocol.AllocPending | AllocActive
+	expires time.Time
+	be      Backend // submits into it; nil until it is running
+	hash    string
+	graph   []byte
+}
+
+// unsynced reports that the control plane lacks a graph we hold, so the next
+// pull should come soon.
+func (a *Agent) unsynced() bool {
+	if a.sliceKnown != a.sliceHash {
+		return true
+	}
+	for name, o := range a.owned {
+		if o.hash != "" && a.ownedKnown[name] != o.hash {
+			return true
+		}
+	}
+	return false
+}
+
+func (a *Agent) now() time.Time {
+	if a.Now != nil {
+		return a.Now()
+	}
+	return time.Now()
+}
+
+func (a *Agent) logf(format string, args ...any) {
+	if a.Logger != nil {
+		a.Logger.Printf(format, args...)
+	}
+}
+
+// InitOptions are what `agent init` needs.
+type InitOptions struct {
+	Dir       string
+	Token     string // enrollment token from the owner
+	Principal string // the owner's public key, brought to the site by the owner
+	// AllowPlainHTTP permits an http://localhost control plane (tests, demos).
+	AllowPlainHTTP bool
+	// Cluster, when set, is the name the owner expects this site to get. The
+	// name comes back from the control plane; this makes the agent check it.
+	Cluster string
+}
+
+// Bounds on what the control plane can make an agent hold. The agent trusts
+// the control plane for nothing but delivery, and that includes not being
+// made to fill the account's disk or to stop listening.
+const (
+	maxInbound = 1024    // messages handled from one pull
+	maxOutbox  = 4096    // unacknowledged messages kept; beyond it no new work is taken
+	maxWork    = 16384   // attempts remembered
+	maxWorkID  = 256     // bytes in a work id
+	maxSeqJump = 1 << 20 // how far ahead of the last message a sequence number may be
+	maxLogText = 512     // bytes of control-plane text in one log line
+
+	minHeartbeatS = 1
+	maxHeartbeatS = 3600
+)
+
+var (
+	agentID   = regexp.MustCompile(`^agt_[A-Za-z0-9_-]{1,64}$`)
+	siteName  = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,62}$`)
+	workIDSet = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:-]*$`)
+)
+
+// validWork reports whether a work id and attempt from the control plane are
+// ones this agent will keep a record under.
+func validWork(work string, attempt int) bool {
+	return len(work) <= maxWorkID && workIDSet.MatchString(work) && attempt >= 0
+}
+
+func clampHeartbeat(s int) int {
+	switch {
+	case s <= 0:
+		return 15
+	case s < minHeartbeatS:
+		return minHeartbeatS
+	case s > maxHeartbeatS:
+		return maxHeartbeatS
+	}
+	return s
+}
+
+// Init enrolls a new agent: it makes a key that never leaves dir, trades the
+// single-use token for an identity, and writes a starting policy that trusts
+// exactly one principal.
+func Init(opt InitOptions) (Config, error) {
+	var cfg Config
+	principal, err := identity.ParsePublicOrFile(opt.Principal)
+	if err != nil {
+		return cfg, fmt.Errorf("--principal: %w", err)
+	}
+	boot, err := protocol.DecodeBootstrap(opt.Token)
+	if err != nil {
+		return cfg, err
+	}
+	cfg = Config{URL: strings.TrimRight(boot.URL, "/"), Pin: boot.Pin, AllowPlainHTTP: opt.AllowPlainHTTP}
+	if err := cfg.clientOptions().CheckURL(cfg.URL); err != nil {
+		return cfg, err
+	}
+	if _, err := os.Stat(keyPath(opt.Dir)); err == nil {
+		return cfg, fmt.Errorf("%s already holds an agent; use a new directory or remove it", opt.Dir)
+	}
+	// A policy already in the directory is kept, so it must be one that
+	// trusts this principal: finding out after the token is spent is too late.
+	if _, trusted, err := LoadPolicy(PolicyPath(opt.Dir)); err == nil {
+		if _, ok := trusted[identity.KeyID(principal)]; !ok {
+			return cfg, fmt.Errorf("%s already exists and does not list this principal; edit or remove it first", PolicyPath(opt.Dir))
+		}
+	} else if !os.IsNotExist(err) {
+		return cfg, fmt.Errorf("existing site policy: %w", err)
+	}
+	if err := os.MkdirAll(opt.Dir, 0o700); err != nil {
+		return cfg, err
+	}
+	if err := os.Chmod(opt.Dir, 0o700); err != nil {
+		return cfg, err
+	}
+	pub, priv, err := identity.GenerateKey()
+	if err != nil {
+		return cfg, err
+	}
+	client, err := cfg.clientOptions().HTTPClient(30 * time.Second)
+	if err != nil {
+		return cfg, err
+	}
+	body, _ := json.Marshal(protocol.RegisterRequest{Token: boot.Secret, AgentVersion: Version,
+		Capabilities: []string{"submit", "cancel"}, PublicKey: identity.EncodePublic(pub)})
+	req, err := http.NewRequest("POST", cfg.URL+"/v1/agents/register", bytes.NewReader(body))
+	if err != nil {
+		return cfg, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	identity.SignRequest(req, body, identity.KeyID(pub), priv, time.Now())
+	resp, err := client.Do(req)
+	if err != nil {
+		return cfg, fmt.Errorf("register: %w", err)
+	}
+	defer resp.Body.Close()
+	out, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if resp.StatusCode != http.StatusCreated {
+		return cfg, fmt.Errorf("register: %s: %s", resp.Status, protocol.Clean(string(out), maxLogText))
+	}
+	var reg protocol.RegisterResponse
+	if err := json.Unmarshal(out, &reg); err != nil {
+		return cfg, fmt.Errorf("register: %w", err)
+	}
+	// The answer names this agent. It is used in URLs, file contents and
+	// log lines here, so it is checked like anything else that arrives.
+	if !agentID.MatchString(reg.Agent) || !siteName.MatchString(reg.Cluster) {
+		return cfg, errors.New("register: the control plane answered with an agent id or cluster name that is not valid")
+	}
+	if opt.Cluster != "" && reg.Cluster != opt.Cluster {
+		return cfg, fmt.Errorf("register: the token was for cluster %q, not %q as expected; it is spent now, so ask for a new one", reg.Cluster, opt.Cluster)
+	}
+	cfg.Agent, cfg.Cluster, cfg.Manager = reg.Agent, reg.Cluster, protocol.Clean(reg.Manager, 64)
+	cfg.HeartbeatS = clampHeartbeat(reg.HeartbeatIntervalS)
+	for _, s := range reg.Scopes {
+		cfg.Scopes = append(cfg.Scopes, protocol.Clean(s, 64))
+	}
+	if err := identity.SavePrivate(keyPath(opt.Dir), priv); err != nil {
+		return cfg, err
+	}
+	if err := writeJSON(configPath(opt.Dir), cfg, 0o600); err != nil {
+		return cfg, err
+	}
+	if _, err := os.Stat(PolicyPath(opt.Dir)); os.IsNotExist(err) {
+		if err := writeJSON(PolicyPath(opt.Dir), DefaultPolicy(identity.EncodePublic(principal)), 0o600); err != nil {
+			return cfg, err
+		}
+	}
+	return cfg, nil
+}
+
+// ReadConfig reads an enrolled agent directory's configuration.
+func ReadConfig(dir string) (Config, error) {
+	var cfg Config
+	blob, err := os.ReadFile(configPath(dir))
+	if err != nil {
+		return cfg, fmt.Errorf("%s is not an enrolled agent directory (run `fluxq agent init`): %w", dir, err)
+	}
+	return cfg, json.Unmarshal(blob, &cfg)
+}
+
+// Open loads an enrolled agent from its directory.
+func Open(dir string, backend Backend, logger *log.Logger) (*Agent, error) {
+	a := &Agent{Dir: dir, Backend: backend, Logger: logger}
+	// The files in here are replaced by rename, so whoever can write the
+	// directory can swap the policy or the key whatever their own modes are.
+	if info, err := os.Stat(dir); err == nil && info.Mode().Perm()&0o022 != 0 {
+		return nil, fmt.Errorf("%s is writable by other users (mode %04o); chmod go-w it", dir, info.Mode().Perm())
+	}
+	blob, err := os.ReadFile(configPath(dir))
+	if err != nil {
+		return nil, fmt.Errorf("%s is not an enrolled agent directory (run `fluxq agent init`): %w", dir, err)
+	}
+	if err := json.Unmarshal(blob, &a.Config); err != nil {
+		return nil, err
+	}
+	if err := a.Config.clientOptions().CheckURL(a.Config.URL); err != nil {
+		return nil, err
+	}
+	if a.key, err = identity.LoadPrivate(keyPath(dir)); err != nil {
+		return nil, err
+	}
+	a.keyID = a.Config.Agent
+	a.Config.HeartbeatS = clampHeartbeat(a.Config.HeartbeatS)
+	// The long poll holds a call open for up to one heartbeat.
+	a.HTTP, err = a.Config.clientOptions().HTTPClient(time.Duration(a.Config.HeartbeatS)*time.Second + 30*time.Second)
+	if err != nil {
+		return nil, err
+	}
+	if blob, err := os.ReadFile(statePath(dir)); err == nil {
+		if err := json.Unmarshal(blob, &a.st); err != nil {
+			return nil, fmt.Errorf("state file is damaged: %w", err)
+		}
+	}
+	if a.st.Work == nil {
+		a.st.Work = map[string]*entry{}
+	}
+	if a.st.Statements == nil {
+		a.st.Statements = map[string]*used{}
+	}
+	if _, _, err := LoadPolicy(PolicyPath(dir)); err != nil {
+		return nil, err
+	}
+	return a, nil
+}
+
+func writeJSON(path string, v any, mode os.FileMode) error {
+	blob, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		return err
+	}
+	// Written whole and flushed before it replaces the old file: the state
+	// records which signatures have been spent, and a crash must not leave a
+	// file that has forgotten one.
+	tmp := path + ".tmp"
+	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, mode)
+	if err != nil {
+		return err
+	}
+	if _, err = f.Write(append(blob, '\n')); err == nil {
+		err = f.Sync()
+	}
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	return os.Rename(tmp, path)
+}
+
+func (a *Agent) save() error { return writeJSON(statePath(a.Dir), a.st, 0o600) }
+
+func workKey(work string, attempt int) string { return work + "#" + strconv.Itoa(attempt) }
+
+// send queues a reliable message for the control plane.
+func (a *Agent) send(t protocol.Type, body any) {
+	a.st.SendSeq++
+	env, err := protocol.Pack(t, a.Config.Agent, a.st.SendSeq, a.now(), body)
+	if err != nil {
+		a.logf("pack %s: %v", t, err)
+		return
+	}
+	a.st.Outbox = append(a.st.Outbox, env)
+}
+
+// Run pulls on a fixed interval until stop closes. Every pull is a heartbeat:
+// it reports, collects whatever is waiting, and returns. Nothing is held open
+// unless Config.LongPoll is set, and then for at most one interval.
+func (a *Agent) Run(stop <-chan struct{}) error {
+	interval := time.Duration(a.Config.HeartbeatS) * time.Second
+	backoff := time.Second
+	var wait time.Duration
+	if a.Config.LongPoll {
+		wait = interval
+	}
+	for {
+		started := time.Now()
+		got, err := a.Step(wait)
+		var pause time.Duration
+		switch {
+		case err != nil:
+			a.logf("sync: %v (retrying in %s)", err, backoff)
+			pause = backoff
+			if backoff < interval {
+				backoff *= 2
+			}
+		case got > 0 || a.unsynced():
+			// There was work, or the control plane lacks our resource graph
+			// (it restarted): go again soon, but never spin.
+			backoff = time.Second
+			pause = time.Second - time.Since(started)
+		default:
+			// Quiet: next heartbeat one interval after this one began.
+			backoff = time.Second
+			pause = interval - time.Since(started)
+		}
+		if pause < 100*time.Millisecond {
+			pause = 100 * time.Millisecond
+		}
+		select {
+		case <-stop:
+			return nil
+		case <-time.After(pause):
+		}
+	}
+}
+
+// Step is one cycle: look at the site, pull, act on what came back. It returns
+// how many messages the control plane sent.
+func (a *Agent) Step(wait time.Duration) (int, error) {
+	a.poll()
+	hb, err := a.heartbeat()
+	if err != nil {
+		return 0, err
+	}
+	hbEnv, err := protocol.Pack(protocol.TypeHeartbeat, a.Config.Agent, 0, a.now(), hb)
+	if err != nil {
+		return 0, err
+	}
+	if err := a.save(); err != nil {
+		return 0, err
+	}
+	out := protocol.Batch{V: protocol.Version, Agent: a.Config.Agent, Ack: a.st.PeerSeq,
+		Messages: append([]protocol.Envelope{hbEnv}, a.st.Outbox...)}
+	tr := a.Transport
+	if tr == nil {
+		tr = httpPull{a}
+	}
+	in, err := tr.Exchange(out, wait)
+	if err != nil {
+		return 0, err
+	}
+	a.sliceKnown, a.ownedKnown = in.SliceHash, in.OwnedHashes
+	kept := a.st.Outbox[:0:0]
+	for _, e := range a.st.Outbox {
+		if e.Seq > in.Ack {
+			kept = append(kept, e)
+		}
+	}
+	a.st.Outbox = kept
+	n := 0
+	for i, env := range in.Messages {
+		if env.Seq <= a.st.PeerSeq {
+			continue
+		}
+		// A number far past the last one is not the next message. Taking it
+		// would make every real message after it look like a repeat, for
+		// good: the number is remembered across restarts.
+		if env.Seq-a.st.PeerSeq > maxSeqJump {
+			return n, fmt.Errorf("the control plane sent message %d after %d; refusing to skip that far", env.Seq, a.st.PeerSeq)
+		}
+		// Each message can cost an answer that is kept until acknowledged.
+		// With too many unacknowledged, or too many in one pull, the rest
+		// wait: they are not acknowledged, so they come again.
+		if i >= maxInbound || len(a.st.Outbox) >= maxOutbox {
+			a.logf("holding %d further messages: %d answers are still unacknowledged", len(in.Messages)-i, len(a.st.Outbox))
+			break
+		}
+		a.handle(env)
+		a.st.PeerSeq = env.Seq
+		n++
+		// What was done about an offer must be on disk before the next one
+		// is looked at. Anything else is safe to see twice (a cancel is
+		// obeyed again to the same effect), so it is saved with the batch.
+		if env.Type != protocol.TypeOffer {
+			continue
+		}
+		if err := a.save(); err != nil {
+			return n, err
+		}
+	}
+	a.prune()
+	return n, a.save()
+}
+
+// httpPull is the default Transport: one signed HTTPS request per exchange.
+type httpPull struct{ a *Agent }
+
+func (t httpPull) Exchange(out protocol.Batch, wait time.Duration) (protocol.Batch, error) {
+	a := t.a
+	var in protocol.Batch
+	body, err := json.Marshal(out)
+	if err != nil {
+		return in, err
+	}
+	url := fmt.Sprintf("%s/v1/agents/%s/sync", a.Config.URL, a.Config.Agent)
+	if wait > 0 {
+		url += fmt.Sprintf("?wait=%d", int(wait/time.Second))
+	}
+	req, err := http.NewRequest("POST", url, bytes.NewReader(body))
+	if err != nil {
+		return in, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	identity.SignRequest(req, body, a.keyID, a.key, a.now())
+	resp, err := a.HTTP.Do(req)
+	if err != nil {
+		return in, err
+	}
+	defer resp.Body.Close()
+	blob, err := io.ReadAll(io.LimitReader(resp.Body, 64<<20))
+	if err != nil {
+		return in, err
+	}
+	if resp.StatusCode != http.StatusOK {
+		return in, fmt.Errorf("%s: %s", resp.Status, protocol.Clean(string(blob), maxLogText))
+	}
+	return in, json.Unmarshal(blob, &in)
+}
+
+func (a *Agent) heartbeat() (protocol.Heartbeat, error) {
+	hb := protocol.Heartbeat{AsOf: a.now().UTC()}
+	g, err := a.Backend.Resources(a.Config.Cluster)
+	if err != nil {
+		// Keep reporting on work even when the resource query fails; the
+		// control plane keeps the last graph it had.
+		a.logf("resources: %v", err)
+	} else {
+		blob, err := json.Marshal(g)
+		if err != nil {
+			return hb, err
+		}
+		sum := sha256.Sum256(blob)
+		a.sliceHash, a.sliceJSON = hex.EncodeToString(sum[:]), blob
+	}
+	hb.Slice = protocol.Slice{Format: "jgf", Hash: a.sliceHash}
+	if a.sliceHash != "" && a.sliceHash != a.sliceKnown {
+		hb.Slice.Graph = a.sliceJSON
+	}
+	if p, _, err := LoadPolicy(PolicyPath(a.Dir)); err != nil {
+		a.logf("policy: %v", err)
+	} else {
+		hb.Limits = protocol.Limits{Accounts: p.Banks, QoS: p.Queues, MaxJobs: p.MaxActiveJobs}
+	}
+	a.reportOwned(&hb)
+	keys := make([]string, 0, len(a.st.Work))
+	for k := range a.st.Work {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		if e := a.st.Work[k]; !e.over() {
+			hb.Work = append(hb.Work, protocol.WorkState{Work: e.Work, Attempt: e.Attempt, State: e.State, Native: e.Native})
+		}
+	}
+	return hb, nil
+}
+
+// reportOwned adds the allocations held here to a heartbeat. It is the whole
+// list every time: an allocation the control plane stops hearing about is one
+// that is over. A scheduler that cannot be asked right now is not the same as
+// an allocation that ended, so on any doubt the last known state is repeated.
+func (a *Agent) reportOwned(hb *protocol.Heartbeat) {
+	al, ok := a.Backend.(Allocator)
+	if !ok {
+		return
+	}
+	list, err := LoadAllocations(a.Dir)
+	if err != nil {
+		a.logf("allocations: %v", err)
+		for _, o := range a.owned {
+			hb.Owned = append(hb.Owned, a.ownedReport(o))
+		}
+		return
+	}
+	if a.owned == nil {
+		a.owned = map[string]*ownedAlloc{}
+	}
+	listed := map[string]bool{}
+	for _, rec := range list {
+		o := a.owned[rec.Name]
+		if o == nil || o.Native != rec.Native {
+			o = &ownedAlloc{Allocation: rec, state: protocol.AllocPending}
+		}
+		st, err := al.Allocation(rec.Native)
+		switch {
+		case err != nil:
+			a.logf("allocation %s (%s): %v", rec.Name, rec.Native, err)
+			if a.owned[rec.Name] == nil {
+				continue // never seen running; nothing to repeat
+			}
+		case st.State == "":
+			if a.owned[rec.Name] != nil {
+				a.logf("allocation %s (%s) is over", rec.Name, rec.Native)
+			}
+			continue
+		default:
+			if st.State != o.state {
+				a.logf("allocation %s (%s) -> %s", rec.Name, rec.Native, st.State)
+			}
+			o.state, o.expires = st.State, st.ExpiresAt
+		}
+		if o.state == protocol.AllocActive && o.hash == "" {
+			a.describe(al, o)
+		}
+		a.owned[rec.Name], listed[rec.Name] = o, true
+		hb.Owned = append(hb.Owned, a.ownedReport(o))
+	}
+	for name := range a.owned {
+		if !listed[name] {
+			delete(a.owned, name)
+		}
+	}
+	// Work in an allocation that is gone went with it. Nothing is reported
+	// for it: the control plane sees the allocation leave this heartbeat and
+	// treats the attempt as lost, which lets it plan another. Saying "failed"
+	// here would end a job that only lost its nodes.
+	for _, e := range a.st.Work {
+		if e.Alloc == "" || e.over() || a.owned[e.Alloc] != nil {
+			continue
+		}
+		e.State = protocol.WorkFailed
+		a.logf("work %s (%s) ended with allocation %s", workKey(e.Work, e.Attempt), e.Native, e.Alloc)
+	}
+}
+
+// describe connects to a running allocation and reads what it holds.
+func (a *Agent) describe(al Allocator, o *ownedAlloc) {
+	if o.be == nil {
+		be, err := al.Within(o.Native)
+		if err != nil {
+			a.logf("allocation %s: cannot reach its scheduler yet: %v", o.Name, err)
+			return
+		}
+		o.be = be
+	}
+	g, err := o.be.Resources(protocol.AllocCluster(a.Config.Cluster, o.Name))
+	if err != nil {
+		a.logf("allocation %s: resources: %v", o.Name, err)
+		return
+	}
+	blob, err := json.Marshal(g)
+	if err != nil {
+		return
+	}
+	sum := sha256.Sum256(blob)
+	o.hash, o.graph = hex.EncodeToString(sum[:]), blob
+}
+
+// ownedReport is one allocation as the heartbeat carries it. It is only
+// called active once we can say what is in it.
+func (a *Agent) ownedReport(o *ownedAlloc) protocol.Owned {
+	r := protocol.Owned{Alloc: o.Name, Native: o.Native, State: protocol.AllocPending, ExpiresAt: o.expires}
+	if o.state == protocol.AllocActive && o.hash != "" {
+		r.State, r.Hash = protocol.AllocActive, o.hash
+		if a.ownedKnown[o.Name] != o.hash {
+			r.Graph = o.graph
+		}
+	}
+	return r
+}
+
+// backendFor is the scheduler an attempt was submitted to.
+func (a *Agent) backendFor(e *entry) Backend {
+	if e.Alloc == "" {
+		return a.Backend
+	}
+	if o := a.owned[e.Alloc]; o != nil {
+		return o.be
+	}
+	return nil
+}
+
+func (a *Agent) active() int {
+	n := 0
+	for _, e := range a.st.Work {
+		if !e.over() {
+			n++
+		}
+	}
+	return n
+}
+
+// poll asks the scheduler about every job still open and queues an update for
+// each change.
+func (a *Agent) poll() {
+	for _, e := range a.st.Work {
+		if e.over() || e.Native == "" {
+			continue
+		}
+		a.refresh(e)
+	}
+}
+
+func (a *Agent) refresh(e *entry) {
+	be := a.backendFor(e)
+	if be == nil {
+		return // its allocation is not known yet (we just started); reportOwned settles it
+	}
+	st, err := be.Status(e.Native)
+	if err != nil {
+		a.logf("status %s (%s): %v", workKey(e.Work, e.Attempt), e.Native, err)
+		return
+	}
+	if st.State == e.State {
+		return
+	}
+	e.State = st.State
+	a.send(protocol.TypeUpdate, protocol.Update{Work: e.Work, Attempt: e.Attempt, State: st.State,
+		Native: e.Native, Exit: st.Exit, Detail: st.Detail, At: a.now().UTC()})
+	a.logf("work %s (%s) -> %s", workKey(e.Work, e.Attempt), e.Native, st.State)
+}
+
+func (a *Agent) handle(env protocol.Envelope) {
+	switch env.Type {
+	case protocol.TypeOffer:
+		var o protocol.Offer
+		if err := json.Unmarshal(env.Body, &o); err != nil {
+			a.logf("offer seq %d does not parse: %v", env.Seq, err)
+			return
+		}
+		a.offer(o)
+	case protocol.TypeCancel:
+		var c protocol.Cancel
+		if err := json.Unmarshal(env.Body, &c); err != nil {
+			a.logf("cancel seq %d does not parse: %v", env.Seq, err)
+			return
+		}
+		a.cancel(c)
+	default:
+		a.logf("ignoring message type %q (seq %d)", protocol.Clean(string(env.Type), 64), env.Seq)
+	}
+}
+
+func (a *Agent) reject(o protocol.Offer, r protocol.Reason) {
+	a.send(protocol.TypeReject, protocol.Reject{Work: o.Work, Attempt: o.Attempt, Reason: r})
+	a.logf("REJECT %s: %s: %s", workKey(protocol.Clean(o.Work, maxWorkID), o.Attempt), r.Code, protocol.Clean(r.Detail, maxLogText))
+}
+
+// offer is the gate. Nothing reaches the scheduler without passing every
+// check here, in this order: is it something we do, is it still wanted, did a
+// trusted principal sign it, has that signature been used up, does local
+// policy allow it.
+func (a *Agent) offer(o protocol.Offer) {
+	if !validWork(o.Work, o.Attempt) {
+		a.logf("dropping an offer whose work id is not valid: %q", protocol.Clean(o.Work, 64))
+		return
+	}
+	key := workKey(o.Work, o.Attempt)
+	if e, seen := a.st.Work[key]; seen {
+		if e.State == "submitting" {
+			// We stopped between asking the scheduler and writing down its
+			// answer. Submitting again could run the job twice, so this
+			// attempt is given up instead.
+			e.State = protocol.WorkFailed
+			a.reject(o, protocol.Reason{Code: protocol.CodeInternal,
+				Detail: "agent restarted during submit; a job tagged fluxq work " + key + " may exist at the site"})
+		}
+		return // otherwise already answered
+	}
+	if len(a.st.Work) >= maxWork {
+		r := protocol.Reason{Code: protocol.CodeOverLimit, Detail: fmt.Sprintf("this agent is already tracking %d attempts", len(a.st.Work)), RetryAfterS: 300}
+		a.reject(o, r)
+		return
+	}
+	if o.Kind != protocol.KindJob {
+		a.reject(o, protocol.Reason{Code: protocol.CodeUnsupported, Detail: fmt.Sprintf("kind %q is not supported by this agent", o.Kind)})
+		return
+	}
+	// Where it goes: the site's shared queue, or an allocation held here.
+	backend, site := a.Backend, a.Config.Cluster
+	var into *ownedAlloc
+	if o.Target != protocol.TargetShared {
+		into = a.owned[o.Target]
+		if into == nil || into.state != protocol.AllocActive || into.be == nil {
+			a.reject(o, protocol.Reason{Code: protocol.CodeUnsupported, Detail: fmt.Sprintf("no running allocation %q here", o.Target)})
+			return
+		}
+		backend, site = into.be, protocol.AllocCluster(a.Config.Cluster, into.Name)
+	}
+	now := a.now()
+	if now.After(o.ExpiresAt) {
+		a.reject(o, protocol.Reason{Code: protocol.CodeExpired, Detail: "offer expired before it was collected"})
+		return
+	}
+	policy, trusted, err := LoadPolicy(PolicyPath(a.Dir)) // read every time: an edit takes effect at once
+	if err != nil {
+		a.reject(o, protocol.Reason{Code: protocol.CodeInternal, Detail: "site policy is unreadable"})
+		a.logf("policy: %v", err)
+		return
+	}
+	stmt, err := o.Signed.Verify(trusted, now)
+	if err != nil {
+		a.reject(o, protocol.Reason{Code: protocol.CodeUntrusted, Detail: err.Error()})
+		return
+	}
+	// A job signed for the site may run in an allocation at the site: it is
+	// the same agent and the same record of what has been run.
+	if !stmt.AllowsSite(site) && !stmt.AllowsSite(a.Config.Cluster) {
+		a.reject(o, protocol.Reason{Code: protocol.CodeUntrusted, Detail: "the signer did not name this site"})
+		return
+	}
+	u := a.st.Statements[stmt.ID]
+	if u == nil {
+		u = &used{Work: o.Work, NotAfter: stmt.NotAfter}
+	}
+	if u.Work != o.Work {
+		a.reject(o, protocol.Reason{Code: protocol.CodeUntrusted, Detail: "this signature was already used for different work (" + u.Work + ")"})
+		return
+	}
+	if len(u.Attempts) >= stmt.MaxAttempts {
+		a.reject(o, protocol.Reason{Code: protocol.CodeUntrusted, Detail: fmt.Sprintf("this signature allows %d attempts here and all are used", stmt.MaxAttempts)})
+		return
+	}
+	if into != nil {
+		err = policy.CheckOwned(stmt.Jobspec, into.expires.Sub(now))
+	} else {
+		err = policy.Check(stmt.Jobspec, a.active())
+	}
+	if err != nil {
+		a.reject(o, reasonOf(err))
+		return
+	}
+	native, err := RenderFlux(stmt.Jobspec, o.Work, o.Attempt)
+	if err != nil {
+		a.reject(o, protocol.Reason{Code: protocol.CodeUnsupported, Detail: "cannot render: " + err.Error()})
+		return
+	}
+	// Spend the attempt and note the intent BEFORE submitting, so a crash
+	// can never leave a submitted job that we would submit again.
+	u.Attempts = append(u.Attempts, o.Attempt)
+	a.st.Statements[stmt.ID] = u
+	e := &entry{Work: o.Work, Attempt: o.Attempt, Statement: stmt.ID, State: "submitting"}
+	if into != nil {
+		e.Alloc = into.Name
+	}
+	a.st.Work[key] = e
+	if err := a.save(); err != nil {
+		delete(a.st.Work, key)
+		a.reject(o, protocol.Reason{Code: protocol.CodeInternal, Detail: "cannot write agent state"})
+		return
+	}
+	id, err := backend.Submit(native)
+	if err != nil {
+		e.State = protocol.WorkFailed
+		a.reject(o, protocol.Reason{Code: protocol.CodeInternal, Detail: err.Error()})
+		return
+	}
+	e.Native, e.State = id, protocol.WorkPending
+	a.send(protocol.TypeAccept, protocol.Accept{Work: o.Work, Attempt: o.Attempt, Native: id})
+	a.logf("ACCEPT %s as %s (signed by %s)", key, id, stmt.Principal)
+}
+
+// cancel always complies, and always answers.
+func (a *Agent) cancel(c protocol.Cancel) {
+	if !validWork(c.Work, c.Attempt) {
+		a.logf("dropping a cancel whose work id is not valid: %q", protocol.Clean(c.Work, 64))
+		return
+	}
+	key := workKey(c.Work, c.Attempt)
+	e, ok := a.st.Work[key]
+	if !ok {
+		// Never started here. Remember that, so the offer cannot be honored
+		// if it somehow turns up later, and confirm. (When the record is
+		// full the offer would be refused anyway.)
+		if len(a.st.Work) < maxWork {
+			a.st.Work[key] = &entry{Work: c.Work, Attempt: c.Attempt, State: protocol.WorkCancelled}
+		}
+		a.send(protocol.TypeUpdate, protocol.Update{Work: c.Work, Attempt: c.Attempt, State: protocol.WorkCancelled, At: a.now().UTC()})
+		return
+	}
+	if e.over() || e.Native == "" {
+		return // its final state was, or will be, reported by poll
+	}
+	if be := a.backendFor(e); be == nil {
+		a.logf("cancel %s (%s): its allocation is not reachable", key, e.Native)
+	} else if err := be.Cancel(e.Native); err != nil {
+		a.logf("cancel %s (%s): %v", key, e.Native, err)
+	}
+	a.logf("CANCEL %s (%s): %s", key, e.Native, protocol.Clean(c.Reason, maxLogText))
+	a.refresh(e)
+}
+
+// prune forgets finished work the control plane has heard about, and
+// statements that can no longer verify anyway.
+func (a *Agent) prune() {
+	if len(a.st.Outbox) > 0 {
+		return // something about finished work may still be unacknowledged
+	}
+	now := a.now()
+	live := map[string]bool{}
+	for id, u := range a.st.Statements {
+		if now.After(u.NotAfter) {
+			delete(a.st.Statements, id)
+			continue
+		}
+		live[id] = true
+	}
+	for k, e := range a.st.Work {
+		if e.over() && !live[e.Statement] {
+			delete(a.st.Work, k)
+		}
+	}
+}

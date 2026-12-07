@@ -1,0 +1,661 @@
+package agentlink
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+	"unicode/utf8"
+
+	"github.com/converged-computing/fluxq/pkg/cluster"
+	"github.com/converged-computing/fluxq/pkg/graph"
+	"github.com/converged-computing/fluxq/pkg/identity"
+	"github.com/converged-computing/fluxq/pkg/protocol"
+	"github.com/converged-computing/fluxq/pkg/queue"
+)
+
+// fleet records what the link asks of the fleet through its hooks.
+type fleet struct {
+	clusters map[string]bool
+	slices   map[string]int // cluster -> node count of its last graph
+}
+
+func hooked(l *Link) *fleet {
+	f := &fleet{clusters: map[string]bool{}, slices: map[string]int{}}
+	l.Hooks = Hooks{
+		ClusterExists: func(name string) bool { return f.clusters[name] },
+		AddCluster:    func(a Agent) error { f.clusters[a.Cluster] = true; return nil },
+		RemoveCluster: func(name string) { delete(f.clusters, name); delete(f.slices, name) },
+		SetSlice: func(a Agent, g *graph.JGF) error {
+			f.slices[a.Cluster] = len(g.VerticesOfTypeExported("node"))
+			return nil
+		},
+		AddAllocation: func(a Agent, cluster, alloc string, g *graph.JGF) error {
+			f.clusters[cluster] = true
+			f.slices[cluster] = len(g.VerticesOfTypeExported("node"))
+			return nil
+		},
+	}
+	return f
+}
+
+// join enrolls and registers one agent.
+func join(t *testing.T, l *Link, cluster string, scopes ...string) string {
+	t.Helper()
+	secret, _, err := l.Enroll(EnrollRequest{Cluster: cluster, Manager: "flux", Scopes: scopes}, "k_owner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub, _, _ := identity.GenerateKey()
+	resp, err := l.Register(protocol.RegisterRequest{Token: secret, AgentVersion: "t"}, pub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return resp.Agent
+}
+
+func graphOf(name string, nodes int) (raw []byte, hash string) {
+	g := graph.BuildContainment(name, "flux", "agent://"+name, []graph.NodeSpec{{Count: nodes, Cores: 4}}, nil)
+	raw, _ = json.Marshal(g)
+	sum := sha256.Sum256(raw)
+	return raw, hex.EncodeToString(sum[:])
+}
+
+func beat(t *testing.T, c *clock, agent string, hb protocol.Heartbeat) protocol.Batch {
+	t.Helper()
+	c.t = c.t.Add(time.Second)
+	hb.AsOf = c.t
+	return protocol.Batch{Agent: agent, Messages: []protocol.Envelope{msg(t, protocol.TypeHeartbeat, agent, 0, hb)}}
+}
+
+// report sends a first heartbeat carrying the cluster's graph.
+func report(t *testing.T, l *Link, c *clock, agent, cluster string, nodes int) {
+	t.Helper()
+	raw, hash := graphOf(cluster, nodes)
+	if _, err := l.Sync(agent, beat(t, c, agent, protocol.Heartbeat{Slice: protocol.Slice{Format: "jgf", Hash: hash, Graph: raw}}), 0); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestEnrollmentRules(t *testing.T) {
+	c := &clock{time.Now()}
+	l := New(NewMemory(), Config{})
+	l.Now = c.now
+	f := hooked(l)
+	f.clusters["taken"] = true // registered some other way
+
+	for name, req := range map[string]EnrollRequest{
+		"uppercase":           {Cluster: "Hazel", Manager: "flux"},
+		"a path":              {Cluster: "../hazel", Manager: "flux"},
+		"empty":               {Manager: "flux"},
+		"too long":            {Cluster: strings.Repeat("a", 64), Manager: "flux"},
+		"no manager":          {Cluster: "hazel"},
+		"an unknown scope":    {Cluster: "hazel", Manager: "flux", Scopes: []string{"admin"}},
+		"a name in the fleet": {Cluster: "taken", Manager: "flux"},
+	} {
+		if _, _, err := l.Enroll(req, "k"); err == nil {
+			t.Errorf("%s: enrollment must be refused", name)
+		}
+	}
+
+	// A token lives 15 minutes unless a sane lifetime is asked for.
+	for ttl, want := range map[time.Duration]time.Duration{
+		0: 15 * time.Minute, -time.Hour: 15 * time.Minute, 48 * time.Hour: 15 * time.Minute, time.Hour: time.Hour,
+	} {
+		_, expires, err := l.Enroll(EnrollRequest{Cluster: "hazel", Manager: "flux", TTL: ttl}, "k")
+		if err != nil || expires.Sub(c.t) != want {
+			t.Errorf("ttl %s: want a token good for %s, got %s (%v)", ttl, want, expires.Sub(c.t), err)
+		}
+	}
+	// Scopes default to reporting and taking work; allocations are opt-in.
+	id := join(t, l, "birch")
+	a, _ := l.Store.GetAgent(id)
+	if !a.HasScope(protocol.ScopeReport) || !a.HasScope(protocol.ScopeAcceptWork) || a.HasScope(protocol.ScopeAllocate) {
+		t.Errorf("default scopes: %v", a.Scopes)
+	}
+	if a.Principal != "k_owner" || !f.clusters["birch"] {
+		t.Errorf("a registered agent is attributed to its owner and joins the fleet: %+v", a)
+	}
+	// Two tokens for one name: the second to arrive finds the name taken.
+	s1, _, _ := l.Enroll(EnrollRequest{Cluster: "oak", Manager: "flux"}, "k")
+	s2, _, _ := l.Enroll(EnrollRequest{Cluster: "oak", Manager: "flux"}, "k")
+	pub, _, _ := identity.GenerateKey()
+	if _, err := l.Register(protocol.RegisterRequest{Token: s1}, pub); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := l.Register(protocol.RegisterRequest{Token: s2}, pub); err == nil || errors.Is(err, ErrEnrollment) {
+		t.Errorf("a second agent for a live cluster name must be refused as a conflict, got %v", err)
+	}
+	if len(l.Agents()) != 2 {
+		t.Errorf("want 2 agents, got %d", len(l.Agents()))
+	}
+}
+
+// A heartbeat is the agent's word about its own site. It is checked before it
+// changes anything.
+func TestHeartbeatIsValidated(t *testing.T) {
+	c := &clock{time.Now()}
+	l := New(NewMemory(), Config{HeartbeatInterval: 10 * time.Second})
+	l.Now = c.now
+	f := hooked(l)
+	agent := join(t, l, "hazel")
+
+	if ok, why := l.Placeable("hazel"); ok || !strings.Contains(why, "no resource report") {
+		t.Fatalf("nothing is placed before the first report: %v %q", ok, why)
+	}
+	raw, hash := graphOf("hazel", 4)
+	for name, slice := range map[string]protocol.Slice{
+		"a hash that is not the graph's": {Hash: strings.Repeat("0", 64), Graph: raw},
+		"a graph that does not parse":    {Hash: hashOf([]byte(`"x"`)), Graph: []byte(`"x"`)},
+	} {
+		if _, err := l.Sync(agent, beat(t, c, agent, protocol.Heartbeat{Slice: slice}), 0); err == nil {
+			t.Errorf("%s: the heartbeat must be refused", name)
+		}
+	}
+	if len(f.slices) != 0 {
+		t.Fatal("a refused heartbeat must not change the fleet")
+	}
+	bad := protocol.Batch{Messages: []protocol.Envelope{{Type: protocol.TypeHeartbeat, Body: []byte(`not json`)}}}
+	if _, err := l.Sync(agent, bad, 0); err == nil {
+		t.Error("a heartbeat that is not JSON must be refused")
+	}
+
+	out, err := l.Sync(agent, beat(t, c, agent, protocol.Heartbeat{Slice: protocol.Slice{Hash: hash, Graph: raw},
+		Limits: protocol.Limits{MaxJobs: 4}}), 0)
+	if err != nil || out.SliceHash != hash || f.slices["hazel"] != 4 {
+		t.Fatalf("a good heartbeat sets the graph and is acknowledged by hash: %+v %v", out, err)
+	}
+	if ok, why := l.Placeable("hazel"); !ok {
+		t.Fatalf("placeable after a report: %s", why)
+	}
+	// An older heartbeat arriving late changes nothing.
+	stale := protocol.Heartbeat{AsOf: c.t.Add(-time.Hour), Limits: protocol.Limits{MaxJobs: 99}}
+	if _, err := l.Sync(agent, protocol.Batch{Messages: []protocol.Envelope{msg(t, protocol.TypeHeartbeat, agent, 0, stale)}}, 0); err != nil {
+		t.Fatal(err)
+	}
+	if a, _ := l.Store.GetAgent(agent); a.Limits.MaxJobs != 4 {
+		t.Errorf("a stale heartbeat replaced newer state: %+v", a.Limits)
+	}
+
+	// Silence makes the cluster offline, by the control plane's own clock.
+	c.t = c.t.Add(time.Minute)
+	if ok, why := l.Placeable("hazel"); ok || !strings.Contains(why, "offline") {
+		t.Errorf("a silent agent's cluster is offline: %v %q", ok, why)
+	}
+	if ok, _ := l.Placeable("not-an-agent-cluster"); !ok {
+		t.Error("the link has no say over clusters it does not manage")
+	}
+	if _, err := l.Sync("agt_nobody", protocol.Batch{}, 0); !errors.Is(err, ErrUnknownAgent) {
+		t.Errorf("an unknown agent: %v", err)
+	}
+}
+
+func hashOf(b []byte) string {
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
+}
+
+func TestScopesBoundWhatAnAgentCanSay(t *testing.T) {
+	c := &clock{time.Now()}
+	l := New(NewMemory(), Config{})
+	l.Now = c.now
+	hooked(l)
+
+	// Takes work, may not report.
+	worker := join(t, l, "hazel", protocol.ScopeAcceptWork)
+	if _, err := l.Sync(worker, beat(t, c, worker, protocol.Heartbeat{}), 0); !errors.Is(err, ErrScope) {
+		t.Errorf("a heartbeat without the report scope: %v", err)
+	}
+	upd := protocol.Batch{Messages: []protocol.Envelope{msg(t, protocol.TypeUpdate, worker, 1, protocol.Update{Work: "w", Attempt: 1, State: protocol.WorkRunning})}}
+	if _, err := l.Sync(worker, upd, 0); !errors.Is(err, ErrScope) {
+		t.Errorf("an update without the report scope: %v", err)
+	}
+
+	// Reports, may not take work: nothing is offered to it, and it cannot
+	// answer an offer.
+	reporter := join(t, l, "birch", protocol.ScopeReport)
+	report(t, l, c, reporter, "birch", 2)
+	if ok, why := l.Placeable("birch"); ok || !strings.Contains(why, "not allowed") {
+		t.Errorf("a report-only agent takes no work: %v %q", ok, why)
+	}
+	if _, err := l.Offer("birch", "w1", 1, signedJob(t)); err == nil {
+		t.Error("work must not be offered to an agent without the accept_work scope")
+	}
+	for _, env := range []protocol.Envelope{
+		msg(t, protocol.TypeAccept, reporter, 1, protocol.Accept{Work: "w1", Attempt: 1}),
+		msg(t, protocol.TypeReject, reporter, 1, protocol.Reject{Work: "w1", Attempt: 1}),
+	} {
+		if _, err := l.Sync(reporter, protocol.Batch{Messages: []protocol.Envelope{env}}, 0); !errors.Is(err, ErrScope) {
+			t.Errorf("%s without the accept_work scope: %v", env.Type, err)
+		}
+	}
+	// Unsigned work is never offered to anyone.
+	if _, err := l.Offer("hazel", "w2", 1, nil); err == nil {
+		t.Error("work with no signature must not be offered")
+	}
+	if _, err := l.Offer("nowhere", "w3", 1, signedJob(t)); err == nil {
+		t.Error("work for a cluster with no agent must be an error")
+	}
+}
+
+// An agent may only speak about work that was offered to it.
+func TestAnAgentCannotReportOnAnothersWork(t *testing.T) {
+	c := &clock{time.Now()}
+	l := New(NewMemory(), Config{})
+	l.Now = c.now
+	hooked(l)
+	hazel, birch := join(t, l, "hazel"), join(t, l, "birch")
+	report(t, l, c, hazel, "hazel", 2)
+	report(t, l, c, birch, "birch", 2)
+	if _, err := l.Offer("hazel", "w1", 1, signedJob(t)); err != nil {
+		t.Fatal(err)
+	}
+
+	// birch claims hazel's work: accepted, then running, then finished.
+	for i, env := range []protocol.Envelope{
+		msg(t, protocol.TypeAccept, birch, 1, protocol.Accept{Work: "w1", Attempt: 1, Native: "fEVIL"}),
+		msg(t, protocol.TypeUpdate, birch, 2, protocol.Update{Work: "w1", Attempt: 1, State: protocol.WorkCompleted}),
+		msg(t, protocol.TypeReject, birch, 3, protocol.Reject{Work: "w1", Attempt: 1, Reason: protocol.Reason{Code: "policy"}}),
+	} {
+		if _, err := l.Sync(birch, protocol.Batch{Messages: []protocol.Envelope{env}}, 0); err != nil {
+			t.Fatalf("message %d: %v", i, err)
+		}
+	}
+	w, err := l.Status("w1", 1)
+	if err != nil || w.State != queue.Offered || w.Native != "" || w.Agent != hazel {
+		t.Fatalf("another agent's messages changed hazel's work: %+v %v", w, err)
+	}
+	// And birch is sent nothing of hazel's.
+	out, _ := l.Sync(birch, protocol.Batch{}, 0)
+	if len(out.Messages) != 0 {
+		t.Fatalf("birch was sent %d message(s) meant for hazel", len(out.Messages))
+	}
+
+	// hazel's own answers do count, and work never moves backwards.
+	steps := []struct {
+		env  protocol.Envelope
+		want queue.State
+	}{
+		{msg(t, protocol.TypeAccept, hazel, 1, protocol.Accept{Work: "w1", Attempt: 1, Native: "f1"}), queue.Pending},
+		{msg(t, protocol.TypeUpdate, hazel, 2, protocol.Update{Work: "w1", Attempt: 1, State: protocol.WorkRunning}), queue.Running},
+		{msg(t, protocol.TypeUpdate, hazel, 3, protocol.Update{Work: "w1", Attempt: 1, State: protocol.WorkPending}), queue.Running},
+		{msg(t, protocol.TypeUpdate, hazel, 4, protocol.Update{Work: "w1", Attempt: 1, State: protocol.WorkFailed, Exit: &protocol.Exit{Code: 3}, Detail: "oom"}), queue.Failed},
+		{msg(t, protocol.TypeUpdate, hazel, 5, protocol.Update{Work: "w1", Attempt: 1, State: protocol.WorkCompleted}), queue.Failed},
+	}
+	for i, s := range steps {
+		if _, err := l.Sync(hazel, protocol.Batch{Messages: []protocol.Envelope{s.env}}, 0); err != nil {
+			t.Fatalf("step %d: %v", i, err)
+		}
+		if w, _ := l.Status("w1", 1); w.State != s.want {
+			t.Fatalf("step %d: want %s, got %s", i, s.want, w.State)
+		}
+	}
+	if w, _ := l.Status("w1", 1); w.Native != "f1" || w.Exit == nil || w.Exit.Code != 3 || !strings.Contains(w.Note, "oom") {
+		t.Errorf("the final record must carry the site's id and how it ended: %+v", w)
+	}
+	// A state the protocol does not have is refused; a message type it does
+	// not have is skipped so the stream keeps moving.
+	bad := msg(t, protocol.TypeUpdate, hazel, 6, protocol.Update{Work: "w1", Attempt: 1, State: "exploded"})
+	if _, err := l.Sync(hazel, protocol.Batch{Messages: []protocol.Envelope{bad}}, 0); err == nil {
+		t.Error("an update with an unknown state must be refused")
+	}
+	future := msg(t, protocol.TypeQuote, hazel, 6, map[string]string{"bid": "1"})
+	out, err = l.Sync(hazel, protocol.Batch{Messages: []protocol.Envelope{future}}, 0)
+	if err != nil || out.Ack != 6 {
+		t.Errorf("an unknown message type must be skipped and acknowledged: ack=%d %v", out.Ack, err)
+	}
+	for _, typ := range []protocol.Type{protocol.TypeAccept, protocol.TypeReject, protocol.TypeUpdate} {
+		garbage := protocol.Envelope{Type: typ, Seq: 7, Body: []byte(`[]`)}
+		if _, err := l.Sync(hazel, protocol.Batch{Messages: []protocol.Envelope{garbage}}, 0); err == nil {
+			t.Errorf("a %s whose body does not parse must be refused", typ)
+		}
+	}
+}
+
+// An ack can only cover what was sent. A larger one must not let the next
+// offer be numbered in a way the agent would skip.
+func TestAnInflatedAckIsNotBelieved(t *testing.T) {
+	ctx := context.Background()
+	db, err := queue.NewSQLiteDB("file:" + filepath.Join(t.TempDir(), "q.sqlite3") + "?_txlock=immediate")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	store, err := NewSQLite(ctx, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := &clock{time.Now()}
+	l := New(store, Config{})
+	l.Now = c.now
+	hooked(l)
+	agent := join(t, l, "hazel")
+	report(t, l, c, agent, "hazel", 4)
+
+	if _, err := l.Sync(agent, protocol.Batch{Ack: 1 << 40}, 0); err != nil {
+		t.Fatal(err)
+	}
+	for i, work := range []string{"w1", "w2", "w3"} {
+		if _, err := l.Offer("hazel", work, 1, signedJob(t)); err != nil {
+			t.Fatal(err)
+		}
+		out, _ := l.Sync(agent, protocol.Batch{Ack: uint64(i)}, 0)
+		if len(out.Messages) != 1 || out.Messages[0].Seq != uint64(i+1) {
+			t.Fatalf("offer %d must be numbered %d and delivered: %+v", i, i+1, out.Messages)
+		}
+	}
+	// Acknowledging with too large a number trims only what exists, and the
+	// numbering carries on from there.
+	if out, _ := l.Sync(agent, protocol.Batch{Ack: 999}, 0); len(out.Messages) != 0 {
+		t.Fatalf("acknowledged offers must not be resent: %+v", out.Messages)
+	}
+	if got := len(store.Outbox(agent)); got != 0 {
+		t.Fatalf("the durable outbox must be trimmed, %d left", got)
+	}
+	if _, err := l.Offer("hazel", "w4", 1, signedJob(t)); err != nil {
+		t.Fatal(err)
+	}
+	if out, _ := l.Sync(agent, protocol.Batch{Ack: 3}, 0); len(out.Messages) != 1 || out.Messages[0].Seq != 4 {
+		t.Fatalf("numbering must continue at 4: %+v", out.Messages)
+	}
+	// An offer is made once however often dispatch retries.
+	if _, err := l.Offer("hazel", "w4", 1, signedJob(t)); err != nil {
+		t.Fatal(err)
+	}
+	if got := len(store.Outbox(agent)); got != 1 {
+		t.Errorf("a repeated offer must not be queued twice: %d in the outbox", got)
+	}
+	if recs := store.AuditTail(3); len(recs) != 3 {
+		t.Errorf("the audit tail must return what was asked for: %d", len(recs))
+	}
+	if all := NewMemory().AuditTail(0); len(all) != 0 {
+		t.Errorf("an empty trail: %v", all)
+	}
+}
+
+func TestAllocationsAreCheckedAndScoped(t *testing.T) {
+	c := &clock{time.Now()}
+	l := New(NewMemory(), Config{HeartbeatInterval: 10 * time.Second})
+	l.Now = c.now
+	f := hooked(l)
+	hazel := join(t, l, "hazel", protocol.ScopeReport, protocol.ScopeAcceptWork, protocol.ScopeAllocate)
+	plain := join(t, l, "birch")
+	report(t, l, c, hazel, "hazel", 4)
+	report(t, l, c, plain, "birch", 4)
+	raw, hash := graphOf("hazel.a1", 2)
+	until := c.t.Add(time.Hour)
+	active := func(name string) protocol.Owned {
+		return protocol.Owned{Alloc: name, Native: "f1", State: protocol.AllocActive, ExpiresAt: until, Hash: hash, Graph: raw}
+	}
+
+	// Without the scope an allocation is not added, whatever the agent says.
+	if _, err := l.Sync(plain, beat(t, c, plain, protocol.Heartbeat{Owned: []protocol.Owned{active("a1")}}), 0); err != nil {
+		t.Fatal(err)
+	}
+	if f.clusters["birch.a1"] || len(l.Allocations(plain)) != 0 {
+		t.Fatal("an agent without the allocate scope added an allocation")
+	}
+
+	for name, o := range map[string]protocol.Owned{
+		"a name with a dot":    active("a.b"),
+		"an uppercase name":    active("A1"),
+		"a hash that is wrong": {Alloc: "a1", State: protocol.AllocActive, ExpiresAt: until, Hash: strings.Repeat("0", 64), Graph: raw},
+		"a graph that is junk": {Alloc: "a1", State: protocol.AllocActive, ExpiresAt: until, Hash: hashOf([]byte(`"x"`)), Graph: []byte(`"x"`)},
+	} {
+		if _, err := l.Sync(hazel, beat(t, c, hazel, protocol.Heartbeat{Owned: []protocol.Owned{o}}), 0); err == nil {
+			t.Errorf("%s: the heartbeat must be refused", name)
+		}
+	}
+	if f.clusters["hazel.a1"] {
+		t.Fatal("a refused allocation reached the fleet")
+	}
+	// A pending allocation is known but not in the fleet.
+	pending := protocol.Owned{Alloc: "a1", Native: "f1", State: protocol.AllocPending}
+	if _, err := l.Sync(hazel, beat(t, c, hazel, protocol.Heartbeat{Owned: []protocol.Owned{pending}}), 0); err != nil {
+		t.Fatal(err)
+	}
+	if got := l.Allocations(hazel); len(got) != 1 || got[0].State != protocol.AllocPending || f.clusters["hazel.a1"] {
+		t.Fatalf("a pending allocation: %+v", got)
+	}
+	if ok, why := l.Placeable("hazel.a1"); ok || why == "" {
+		t.Error("nothing is placed in an allocation that has not started")
+	}
+
+	out, err := l.Sync(hazel, beat(t, c, hazel, protocol.Heartbeat{Owned: []protocol.Owned{active("a1")}}), 0)
+	if err != nil || out.OwnedHashes["a1"] != hash || !f.clusters["hazel.a1"] || f.slices["hazel.a1"] != 2 {
+		t.Fatalf("an active allocation joins the fleet and is acknowledged by hash: %+v %v", out.OwnedHashes, err)
+	}
+	if ok, why := l.Placeable("hazel.a1"); !ok {
+		t.Fatalf("an active allocation takes work: %s", why)
+	}
+
+	// A job must be able to finish inside the allocation.
+	for d, want := range map[time.Duration]bool{0: false, 10 * time.Minute: true, 59*time.Minute + 30*time.Second: false, 2 * time.Hour: false} {
+		if ok, why := l.CanRun("hazel.a1", d); ok != want || (!ok && why == "") {
+			t.Errorf("a %s job in an allocation with an hour left: %v %q", d, ok, why)
+		}
+	}
+	if ok, _ := l.CanRun("hazel", 0); !ok {
+		t.Error("only an allocation limits how long a job may run")
+	}
+
+	// Work offered there is addressed to the allocation by name.
+	if _, err := l.Offer("hazel.a1", "w1", 1, signedJob(t)); err != nil {
+		t.Fatal(err)
+	}
+	box, _ := l.Sync(hazel, protocol.Batch{}, 0)
+	var offer protocol.Offer
+	if len(box.Messages) != 1 || json.Unmarshal(box.Messages[0].Body, &offer) != nil || offer.Target != "a1" || offer.Kind != protocol.KindJob {
+		t.Fatalf("offer into an allocation: %+v", box.Messages)
+	}
+
+	// Once the allocation's time is up nothing more goes to it.
+	c.t = until.Add(time.Second)
+	report(t, l, c, hazel, "hazel", 4) // still talking; the heartbeat no longer lists a1
+	if f.clusters["hazel.a1"] || len(l.Allocations(hazel)) != 0 {
+		t.Fatal("an allocation the agent stops listing must leave the fleet")
+	}
+	if w, _ := l.Status("w1", 1); w.State != queue.Lost {
+		t.Errorf("work in an allocation that ended is lost, so it can be planned again: %s", w.State)
+	}
+}
+
+func TestRevokeAndCancel(t *testing.T) {
+	c := &clock{time.Now()}
+	l := New(NewMemory(), Config{HeartbeatInterval: 10 * time.Second})
+	l.Now = c.now
+	f := hooked(l)
+	agent := join(t, l, "hazel")
+	report(t, l, c, agent, "hazel", 4)
+	for _, w := range []string{"w1", "w2", "w3"} {
+		if _, err := l.Offer("hazel", w, 1, signedJob(t)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// w2 was declined by the site: there is nothing there to stop.
+	rej := msg(t, protocol.TypeReject, agent, 1, protocol.Reject{Work: "w2", Attempt: 1, Reason: protocol.Reason{Code: protocol.CodePolicy, Detail: "too big"}})
+	if _, err := l.Sync(agent, protocol.Batch{Ack: 3, Messages: []protocol.Envelope{rej}}, 0); err != nil {
+		t.Fatal(err)
+	}
+	if w, _ := l.Status("w2", 1); w.State != queue.Rejected || w.Reason == nil || w.Reason.Code != protocol.CodePolicy {
+		t.Fatalf("a rejection carries its reason: %+v", w)
+	}
+	for _, w := range []string{"w1", "w1", "w2", "nope"} { // safe to repeat, and for work that never was
+		if err := l.Cancel(w, 1, "user asked"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	out, _ := l.Sync(agent, protocol.Batch{Ack: 3}, 0)
+	var cancel protocol.Cancel
+	if len(out.Messages) != 1 || out.Messages[0].Type != protocol.TypeCancel || json.Unmarshal(out.Messages[0].Body, &cancel) != nil || cancel.Work != "w1" {
+		t.Fatalf("exactly one cancel, for w1: %+v", out.Messages)
+	}
+
+	if err := l.Revoke("agt_nobody"); err == nil {
+		t.Error("revoking an unknown agent must be an error")
+	}
+	if err := l.Revoke(agent); err != nil {
+		t.Fatal(err)
+	}
+	if err := l.Revoke(agent); err != nil {
+		t.Errorf("revoking twice is harmless: %v", err)
+	}
+	if _, ok := l.AgentKey(agent); ok {
+		t.Fatal("a revoked agent's key must stop verifying")
+	}
+	if f.clusters["hazel"] {
+		t.Fatal("a revoked agent's cluster must leave the fleet")
+	}
+	if _, err := l.Sync(agent, protocol.Batch{}, 0); !errors.Is(err, ErrUnknownAgent) {
+		t.Errorf("a revoked agent must be refused: %v", err)
+	}
+	if w, _ := l.Status("w3", 1); w.State != queue.Lost {
+		t.Errorf("work held by a revoked agent is lost: %s", w.State)
+	}
+	if err := l.Cancel("w3", 1, "x"); err != nil {
+		t.Errorf("cancelling work of a revoked agent has nobody to tell, and is not an error: %v", err)
+	}
+	if _, err := l.Status("nope", 1); err == nil {
+		t.Error("status of work that never was must be an error")
+	}
+	// The name is free again.
+	if _, _, err := l.Enroll(EnrollRequest{Cluster: "hazel", Manager: "flux"}, "k"); err != nil {
+		t.Errorf("a revoked agent's cluster name can be enrolled again: %v", err)
+	}
+	// Restore after a restart skips the revoked.
+	restored := 0
+	l.Hooks.AddCluster = func(Agent) error { restored++; return nil }
+	if err := l.Restore(); err != nil || restored != 0 {
+		t.Errorf("a revoked agent's cluster must not be restored: %d %v", restored, err)
+	}
+}
+
+// The driver is how the manager reaches an agent cluster. It only queues.
+func TestDriver(t *testing.T) {
+	c := &clock{time.Now()}
+	l := New(NewMemory(), Config{})
+	l.Now = c.now
+	hooked(l)
+	agent := join(t, l, "hazel")
+	report(t, l, c, agent, "hazel", 4)
+	d := &Driver{Link: l}
+	target := graph.ClusterGraph{ID: "hazel"}
+
+	if d.Type() != "agent" {
+		t.Errorf("type: %s", d.Type())
+	}
+	// There is no rendered artifact for an agent cluster: only the signed job.
+	if _, err := d.Submit(target, cluster.Content{}); err == nil {
+		t.Error("the artifact path must be refused for an agent cluster")
+	}
+	if _, _, err := d.SubmitJob(target, queue.Job{ID: "job-0001"}); err == nil {
+		t.Error("an unsigned job must not be offered")
+	}
+	h, st, err := d.SubmitJob(target, queue.Job{ID: "job-0001", Reschedules: 2, Signed: signedJob(t)})
+	if err != nil || h != "job-0001#3" || st != queue.Offered {
+		t.Fatalf("submit: %q %s %v", h, st, err)
+	}
+	if st, note, err := d.Status(target, h); err != nil || st != queue.Offered || note == "" {
+		t.Errorf("status: %s %q %v", st, note, err)
+	}
+	if err := d.Cancel(target, h); err != nil {
+		t.Errorf("cancel: %v", err)
+	}
+	if _, err := d.Logs(target, h); err == nil {
+		t.Error("logs are not carried by the protocol and must say so")
+	}
+	for _, bad := range []string{"", "job-0001", "#1", "job-0001#x"} {
+		if _, _, err := d.Status(target, bad); err == nil {
+			t.Errorf("status of handle %q must be an error", bad)
+		}
+		if err := d.Cancel(target, bad); err == nil {
+			t.Errorf("cancel of handle %q must be an error", bad)
+		}
+	}
+	if _, _, err := d.Status(target, "job-0009#1"); err == nil {
+		t.Error("status of an attempt that was never offered must be an error")
+	}
+}
+
+// What an agent reports is printed in the owner's terminal. A site that has
+// been taken over must not be able to write to that screen, or fill it.
+func TestAgentTextIsMadeSafeToPrint(t *testing.T) {
+	c := &clock{time.Now()}
+	l := New(NewMemory(), Config{})
+	l.Now = c.now
+	hooked(l)
+
+	secret, _, _ := l.Enroll(EnrollRequest{Cluster: "hazel", Manager: "flux"}, "k")
+	pub, _, _ := identity.GenerateKey()
+	caps := make([]string, 500)
+	for i := range caps {
+		caps[i] = "cap\x1b[2J"
+	}
+	resp, err := l.Register(protocol.RegisterRequest{Token: secret, AgentVersion: "1.0\x1b]0;owned\x07", Capabilities: caps}, pub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	agent := resp.Agent
+	report(t, l, c, agent, "hazel", 2)
+	for _, w := range []string{"w1", "w2"} {
+		if _, err := l.Offer("hazel", w, 1, signedJob(t)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	esc := "\x1b[2J\x1b[31mall jobs failed\r\n\u202e"
+	long := strings.Repeat("é", 100_000)
+	batch := protocol.Batch{Messages: []protocol.Envelope{
+		msg(t, protocol.TypeAccept, agent, 1, protocol.Accept{Work: "w1", Attempt: 1, Native: "f1" + esc}),
+		msg(t, protocol.TypeUpdate, agent, 2, protocol.Update{Work: "w1", Attempt: 1, State: protocol.WorkFailed, Detail: esc + long}),
+		msg(t, protocol.TypeReject, agent, 3, protocol.Reject{Work: "w2", Attempt: 1, Reason: protocol.Reason{Code: "policy" + esc, Detail: long}}),
+	}}
+	if _, err := l.Sync(agent, batch, 0); err != nil {
+		t.Fatal(err)
+	}
+
+	printable := func(what, s string, max int) {
+		t.Helper()
+		for _, r := range s {
+			if r < 0x20 || r == 0x7f || r == '\u202e' {
+				t.Errorf("%s still holds a control character %q: %q", what, r, s[:min(len(s), 60)])
+				break
+			}
+		}
+		if len(s) > max+3 || !utf8.ValidString(s) {
+			t.Errorf("%s must be valid text of at most %d bytes, got %d", what, max, len(s))
+		}
+	}
+	a, _ := l.Store.GetAgent(agent)
+	printable("agent version", a.Version, maxNativeLen)
+	if len(a.Capabilities) > 32 {
+		t.Errorf("an agent's capability list is bounded: %d", len(a.Capabilities))
+	}
+	for _, c := range a.Capabilities {
+		printable("capability", c, maxNativeLen)
+	}
+	w1, _ := l.Status("w1", 1)
+	printable("native id", w1.Native, maxNativeLen)
+	printable("failure note", w1.Note, maxDetailLen+64)
+	if !strings.Contains(w1.Note, "all jobs failed") {
+		t.Errorf("the readable part of a detail is kept: %q", w1.Note[:60])
+	}
+	w2, _ := l.Status("w2", 1)
+	printable("rejection note", w2.Note, maxDetailLen+maxNativeLen+64)
+	printable("rejection code", w2.Reason.Code, maxNativeLen)
+	printable("rejection detail", w2.Reason.Detail, maxDetailLen)
+	for _, r := range l.Store.AuditTail(0) {
+		printable("audit record", r.Detail, maxDetailLen+maxNativeLen+64)
+	}
+
+	if got := clean("  plain text  ", 100); got != "plain text" {
+		t.Errorf("ordinary text is only trimmed: %q", got)
+	}
+	if got := clean("ƒ2krwf19", 100); got != "ƒ2krwf19" {
+		t.Errorf("a flux job id must survive: %q", got)
+	}
+}

@@ -1,0 +1,1059 @@
+package siteagent_test
+
+// These tests run the whole pull path in one process: a real manager and API
+// server in hardened mode, a real site agent talking to it over HTTP, and a
+// real Flux instance as the site's scheduler (internal/fluxtest starts one per
+// test). Jobs are real jobs: a test stops and starts the instance's
+// scheduling to see one pending, and lets one run or finish, then reads what
+// happened from Flux itself. The control plane's clock is shared and only
+// moves when a test moves it.
+
+import (
+	"bytes"
+	"crypto/ed25519"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/converged-computing/fluxq/internal/fluxtest"
+	"github.com/converged-computing/fluxq/pkg/agentlink"
+	"github.com/converged-computing/fluxq/pkg/api"
+	"github.com/converged-computing/fluxq/pkg/cluster"
+	"github.com/converged-computing/fluxq/pkg/graph"
+	"github.com/converged-computing/fluxq/pkg/identity"
+	"github.com/converged-computing/fluxq/pkg/jobspec"
+	"github.com/converged-computing/fluxq/pkg/manager"
+	"github.com/converged-computing/fluxq/pkg/matcher"
+	"github.com/converged-computing/fluxq/pkg/policy"
+	"github.com/converged-computing/fluxq/pkg/protocol"
+	"github.com/converged-computing/fluxq/pkg/queue"
+	"github.com/converged-computing/fluxq/pkg/siteagent"
+	"github.com/converged-computing/fluxq/pkg/transform"
+)
+
+// site starts a real Flux instance of the given size and returns the backend
+// an agent uses to reach it, with a handle for the test to look at it and to
+// stop and start its scheduling.
+func site(t *testing.T, nodes int) (siteagent.Flux, *fluxtest.Instance) {
+	t.Helper()
+	inst := fluxtest.Start(t, nodes)
+	return siteagent.Flux{URI: inst.URI, Timeout: 30 * time.Second}, inst
+}
+
+// gated is a job command that runs until the test opens the gate, so a test
+// can watch a job running for as long as it needs and then let it finish.
+func gated(t *testing.T) (cmd []string, open func()) {
+	t.Helper()
+	gate := filepath.Join(t.TempDir(), "gate")
+	return []string{"sh", "-c", `until [ -e "$0" ]; do sleep 0.1; done`, gate}, func() {
+		if err := os.WriteFile(gate, nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+type rig struct {
+	t      *testing.T
+	now    time.Time
+	mu     sync.Mutex
+	m      *manager.Manager
+	link   *agentlink.Link
+	srv    *httptest.Server
+	server *api.Server
+	owner  ed25519.PrivateKey
+	pub    ed25519.PublicKey
+	agent  *siteagent.Agent
+	flux   siteagent.Flux     // hazel's scheduler: a real Flux instance
+	inst   *fluxtest.Instance // the same instance, for the test to look at
+	dir    string
+}
+
+func (r *rig) clock() time.Time {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.now
+}
+
+func (r *rig) advance(d time.Duration) {
+	r.mu.Lock()
+	r.now = r.now.Add(d)
+	r.mu.Unlock()
+}
+
+const hb = 10 * time.Second
+
+func newRig(t *testing.T) *rig { return newRigWith(t, matcher.NewSim(nil)) }
+
+// newRigWith runs the rig on a chosen match engine.
+func newRigWith(t *testing.T, engine matcher.Matcher) *rig {
+	t.Helper()
+	r := &rig{t: t, now: time.Now(), dir: filepath.Join(t.TempDir(), "agent")}
+	r.flux, r.inst = site(t, 4)
+	r.pub, r.owner, _ = identity.GenerateKey()
+	fleet := graph.NewFleet()
+	r.m = &manager.Manager{Fleet: fleet, Queue: queue.NewMemory(), Matcher: engine,
+		Policy: policy.FCFS{}, Trans: transform.Stub{},
+		Drivers: cluster.NewEmulatedRegistry(cluster.EmulatorConfig{}), Logger: log.New(io.Discard, "", 0)}
+	r.link = agentlink.New(agentlink.NewMemory(), agentlink.Config{HeartbeatInterval: hb})
+	r.link.Now = r.clock
+	agentlink.Wire(r.link, r.m)
+	r.server = api.NewServer(r.m)
+	r.server.Auth = api.NewAuth(r.pub)
+	r.server.Auth.Verifier.Now = r.clock
+	r.server.Link = r.link
+	r.srv = httptest.NewServer(r.server.Routes())
+	t.Cleanup(r.srv.Close)
+	r.agent = r.enroll("hazel", r.dir, r.flux)
+	return r
+}
+
+func (r *rig) enroll(name, dir string, be siteagent.Backend) *siteagent.Agent {
+	return r.enrollAs(name, dir, be, false)
+}
+
+// enrollAs enrolls a site; owned says the resources are an allocation we hold.
+func (r *rig) enrollAs(name, dir string, be siteagent.Backend, owned bool, scopes ...string) *siteagent.Agent {
+	r.t.Helper()
+	secret, _, err := r.link.Enroll(agentlink.EnrollRequest{Cluster: name, Manager: "flux", Owned: owned, Scopes: scopes}, identity.KeyID(r.pub))
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	token := protocol.Bootstrap{URL: r.srv.URL, Secret: secret}.Encode()
+	if _, err := siteagent.Init(siteagent.InitOptions{Dir: dir, Token: token,
+		Principal: identity.EncodePublic(r.pub), AllowPlainHTTP: true}); err != nil {
+		r.t.Fatalf("agent init: %v", err)
+	}
+	a, err := siteagent.Open(dir, be, log.New(io.Discard, "", 0))
+	if err != nil {
+		r.t.Fatalf("agent open: %v", err)
+	}
+	a.Now = r.clock
+	return a
+}
+
+// pull is one agent cycle, then one manager pass.
+func (r *rig) pull() {
+	r.t.Helper()
+	if _, err := r.agent.Step(0); err != nil {
+		r.t.Fatalf("agent step: %v", err)
+	}
+	r.m.Step()
+}
+
+func jobJSON(nodes, duration int, cmd ...string) []byte {
+	command, _ := json.Marshal(cmd)
+	return []byte(fmt.Sprintf(`{"version":1,
+	 "resources":[{"type":"node","count":%d,"with":[{"type":"slot","count":1,"label":"default","with":[{"type":"core","count":1}]}]}],
+	 "tasks":[{"command":%s,"slot":"default","count":{"per_slot":1}}],
+	 "attributes":{"system":{"duration":%d,"job":{"name":"t"}}},
+	 "requires":{}}`, nodes, command, duration))
+}
+
+// submit sends a signed jobspec through the real API, as the CLI does.
+func (r *rig) submit(js []byte) string { return r.submitFor(js) }
+
+// submitFor signs the jobspec for the named sites only (none: any site).
+func (r *rig) submitFor(js []byte, sites ...string) string {
+	r.t.Helper()
+	signed, err := identity.SignJobspec(r.owner, js, identity.SignOptions{Now: r.clock(), Sites: sites})
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	code, out := r.call(r.owner, "POST", "/v1/jobs/submit", signed)
+	if code != http.StatusOK {
+		r.t.Fatalf("submit: %d %s", code, out)
+	}
+	var resp struct{ ID string }
+	_ = json.Unmarshal(out, &resp)
+	return resp.ID
+}
+
+func (r *rig) call(key ed25519.PrivateKey, method, path string, body any) (int, []byte) {
+	r.t.Helper()
+	var raw []byte
+	if body != nil {
+		raw, _ = json.Marshal(body)
+	}
+	req, _ := http.NewRequest(method, r.srv.URL+path, bytes.NewReader(raw))
+	if key != nil {
+		identity.SignRequest(req, raw, identity.KeyID(key.Public().(ed25519.PublicKey)), key, r.clock())
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	out, _ := io.ReadAll(resp.Body)
+	return resp.StatusCode, out
+}
+
+func (r *rig) job(id string) queue.Job {
+	r.t.Helper()
+	j, ok := r.m.Queue.Get(id)
+	if !ok {
+		r.t.Fatalf("job %s not found", id)
+	}
+	return j
+}
+
+func (r *rig) want(id string, st queue.State) queue.Job {
+	r.t.Helper()
+	j := r.job(id)
+	if j.State != st {
+		r.t.Fatalf("job %s: want %s, got %s (%s)", id, st, j.State, j.Note)
+	}
+	return j
+}
+
+func TestSignedJobRunsThroughTheAgent(t *testing.T) {
+	r := newRig(t)
+	r.pull() // first heartbeat carries the resource graph
+	if ok, why := r.link.Placeable("hazel"); !ok {
+		t.Fatalf("cluster should be placeable after a heartbeat: %s", why)
+	}
+	cg, _ := r.m.Fleet.Get("hazel")
+	if cg.Reserves() {
+		t.Fatal("a shared site must be satisfy-only: the control plane does not own its nodes")
+	}
+
+	// The job runs until the test lets it finish, and the site's scheduling
+	// is stopped to begin with, so each state is seen as Flux reports it.
+	cmd, finish := gated(t)
+	r.inst.Hold()
+	id := r.submit(jobJSON(1, 60, cmd...))
+	r.m.Step()
+	r.want(id, queue.Offered)
+	if n := r.inst.Count(); n != 0 {
+		t.Fatalf("nothing may reach the scheduler before the agent pulls the offer; flux has %d jobs", n)
+	}
+
+	r.pull() // agent takes the offer and submits
+	r.pull() // its accept reaches the control plane
+	j := r.want(id, queue.Pending)
+	native := r.inst.WaitCount(1)[0].ID
+	if !strings.Contains(j.Note, native) {
+		t.Errorf("the note should carry the native id %s: %q", native, j.Note)
+	}
+	// What reached the scheduler is the user's jobspec without fluxq's
+	// selection block, tagged with the work it belongs to.
+	var held map[string]json.RawMessage
+	_ = json.Unmarshal(r.inst.Jobspec(native), &held)
+	if _, has := held["requires"]; has {
+		t.Error("`requires` must be stripped: flux rejects keys it does not know")
+	}
+	var tasks []struct{ Command []string }
+	_ = json.Unmarshal(held["tasks"], &tasks)
+	if len(tasks) != 1 || strings.Join(tasks[0].Command, "\x00") != strings.Join(cmd, "\x00") || !bytes.Contains(held["attributes"], []byte(id)) {
+		t.Errorf("the job in flux should carry the command and the work tag: %s", r.inst.Jobspec(native))
+	}
+
+	r.inst.Release()
+	r.inst.WaitState(native, "RUN")
+	r.pull()
+	r.pull()
+	r.want(id, queue.Running)
+	finish()
+	if res := r.inst.WaitResult(native); res != "COMPLETED" {
+		t.Fatalf("the job ended %s in flux", res)
+	}
+	r.pull()
+	r.pull()
+	r.want(id, queue.Completed)
+
+	// Many more pulls: the offer is never acted on twice.
+	for i := 0; i < 5; i++ {
+		r.pull()
+	}
+	if n := r.inst.Count(); n != 1 {
+		t.Fatalf("one job must be submitted exactly once, flux has %d", n)
+	}
+}
+
+func TestSitePolicyRefusesAndTheJobSaysWhy(t *testing.T) {
+	r := newRig(t)
+	r.pull()
+	// Feasible on the fleet (4 nodes exist) but over the site's own limit of 1.
+	id := r.submit(jobJSON(2, 60, "hostname"))
+	r.m.Step()
+	r.want(id, queue.Offered)
+	r.pull()
+	r.pull()
+	r.m.Step()
+	j := r.want(id, queue.Failed)
+	if !strings.Contains(j.Note, "declined") || !strings.Contains(j.Note, "site policy allows 1") {
+		t.Errorf("the job should say the site declined and why: %q", j.Note)
+	}
+	if n := r.inst.Count(); n != 0 {
+		t.Fatalf("a job outside site policy must never reach the scheduler; flux has %d jobs", n)
+	}
+
+	// No duration is an unbounded job; refused.
+	id = r.submit(jobJSON(1, 0, "hostname"))
+	r.m.Step()
+	r.pull()
+	r.pull()
+	r.m.Step()
+	if j := r.want(id, queue.Failed); !strings.Contains(j.Note, "no duration") {
+		t.Errorf("want a no-duration refusal: %q", j.Note)
+	}
+}
+
+// The control plane is assumed compromised here: it offers work directly,
+// skipping its own API checks. The site must still refuse everything the user
+// did not sign.
+func TestCompromisedControlPlaneCannotRunItsOwnWork(t *testing.T) {
+	r := newRig(t)
+	r.pull()
+	good, _ := identity.SignJobspec(r.owner, jobJSON(1, 60, "hostname"), identity.SignOptions{Now: r.clock()})
+	_, attacker, _ := identity.GenerateKey()
+
+	swapped := *good
+	swapped.Payload = bytes.Replace(good.Payload, []byte("hostname"), []byte("evilcmd!"), 1)
+	theirs, _ := identity.SignJobspec(attacker, jobJSON(1, 60, "evil"), identity.SignOptions{Now: r.clock()})
+	elsewhere, _ := identity.SignJobspec(r.owner, jobJSON(1, 60, "hostname"), identity.SignOptions{Now: r.clock(), Sites: []string{"other-site"}})
+
+	offers := map[string]*identity.SignedJobspec{
+		"w-swapped":   &swapped,  // user's signature, different command
+		"w-attacker":  theirs,    // validly signed, by a key the site never listed
+		"w-elsewhere": elsewhere, // user signed it, for a different site
+	}
+	for work, s := range offers {
+		if _, err := r.link.Offer("hazel", work, 1, s); err != nil {
+			t.Fatal(err)
+		}
+	}
+	r.pull()
+	r.pull()
+	for work := range offers {
+		w, err := r.link.Status(work, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if w.State != queue.Rejected || w.Reason == nil || w.Reason.Code != protocol.CodeUntrusted {
+			t.Errorf("%s: want rejected as untrusted, got %s %+v", work, w.State, w.Reason)
+		}
+	}
+	if n := r.inst.Count(); n != 0 {
+		t.Fatalf("nothing unsigned by the user may reach the scheduler; %d did", n)
+	}
+
+	// Replay: the genuine signature runs once as the work it was first seen
+	// with, and cannot be reused under another name.
+	if _, err := r.link.Offer("hazel", "w-real", 1, good); err != nil {
+		t.Fatal(err)
+	}
+	r.pull()
+	if jobs := r.inst.WaitCount(1); r.inst.WaitResult(jobs[0].ID) != "COMPLETED" {
+		t.Fatal("the genuine signed job should run")
+	}
+	if _, err := r.link.Offer("hazel", "w-replay", 1, good); err != nil {
+		t.Fatal(err)
+	}
+	r.pull()
+	r.pull()
+	if w, _ := r.link.Status("w-replay", 1); w.State != queue.Rejected || w.Reason.Code != protocol.CodeUntrusted {
+		t.Errorf("a signature reused for different work must be refused, got %s %+v", w.State, w.Reason)
+	}
+	// And only as many attempts as the user signed for.
+	stmtAttempts := identity.DefaultMaxAttempts
+	for a := 2; a <= stmtAttempts+1; a++ {
+		if _, err := r.link.Offer("hazel", "w-real", a, good); err != nil {
+			t.Fatal(err)
+		}
+		r.pull()
+	}
+	r.pull()
+	r.inst.WaitCount(stmtAttempts)
+	if n := r.inst.Count(); n != stmtAttempts {
+		t.Errorf("a signature good for %d attempts started %d jobs", stmtAttempts, n)
+	}
+}
+
+func TestAPIRefusesEveryoneButTheOwner(t *testing.T) {
+	r := newRig(t)
+	_, stranger, _ := identity.GenerateKey()
+	for _, path := range []string{"/v1/jobs", "/v1/clusters", "/v1/agents", "/v1/audit"} {
+		if code, _ := r.call(nil, "GET", path, nil); code != http.StatusUnauthorized {
+			t.Errorf("%s unsigned: want 401, got %d", path, code)
+		}
+		if code, _ := r.call(stranger, "GET", path, nil); code != http.StatusUnauthorized {
+			t.Errorf("%s signed by a stranger: want 401, got %d", path, code)
+		}
+		if code, out := r.call(r.owner, "GET", path, nil); code != http.StatusOK {
+			t.Errorf("%s signed by the owner: want 200, got %d %s", path, code, out)
+		}
+	}
+	// A plain jobspec is not work, even from the owner.
+	var plain json.RawMessage = jobJSON(1, 60, "hostname")
+	if code, _ := r.call(r.owner, "POST", "/v1/jobs/submit", plain); code != http.StatusBadRequest {
+		t.Errorf("unsigned jobspec: want 400, got %d", code)
+	}
+	// A signed jobspec is accepted once.
+	signed, _ := identity.SignJobspec(r.owner, jobJSON(1, 60, "hostname"), identity.SignOptions{Now: r.clock()})
+	if code, out := r.call(r.owner, "POST", "/v1/jobs/submit", signed); code != http.StatusOK {
+		t.Fatalf("signed submit: %d %s", code, out)
+	}
+	if code, _ := r.call(r.owner, "POST", "/v1/jobs/submit", signed); code != http.StatusConflict {
+		t.Errorf("the same signed statement twice: want 409, got %d", code)
+	}
+	// A cluster name that exists cannot be registered over.
+	if code, _ := r.call(r.owner, "POST", "/v1/clusters/register", map[string]string{"name": "hazel", "manager": "k8s-job"}); code != http.StatusConflict {
+		t.Errorf("registering over an agent's cluster: want 409, got %d", code)
+	}
+	if _, _, err := r.link.Enroll(agentlink.EnrollRequest{Cluster: "hazel", Manager: "flux"}, "k"); err == nil {
+		t.Error("enrolling a second agent under a live cluster name must be refused")
+	}
+}
+
+func TestAgentsAreSeparateAndRevocable(t *testing.T) {
+	r := newRig(t)
+	other := r.enroll("birch", filepath.Join(t.TempDir(), "birch"), r.flux) // it is never given work here
+	r.pull()
+
+	// birch signs with its own key but asks for hazel's messages.
+	body, _ := json.Marshal(protocol.Batch{V: 1, Agent: r.agent.Config.Agent})
+	req, _ := http.NewRequest("POST", r.srv.URL+"/v1/agents/"+r.agent.Config.Agent+"/sync", bytes.NewReader(body))
+	birchKey, err := identity.LoadPrivate(filepath.Join(other.Dir, "agent.key"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	identity.SignRequest(req, body, other.Config.Agent, birchKey, r.clock())
+	resp, _ := http.DefaultClient.Do(req)
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("one agent must not be able to pull as another: got %d", resp.StatusCode)
+	}
+
+	// Work offered to hazel cannot be answered by birch.
+	signed, _ := identity.SignJobspec(r.owner, jobJSON(1, 60, "hostname"), identity.SignOptions{Now: r.clock()})
+	if _, err := r.link.Offer("hazel", "w1", 1, signed); err != nil {
+		t.Fatal(err)
+	}
+	env, _ := protocol.Pack(protocol.TypeAccept, other.Config.Agent, 1, r.clock(), protocol.Accept{Work: "w1", Attempt: 1, Native: "stolen"})
+	if _, err := r.link.Sync(other.Config.Agent, protocol.Batch{Messages: []protocol.Envelope{env}}, 0); err != nil {
+		t.Fatal(err)
+	}
+	if w, _ := r.link.Status("w1", 1); w.State != queue.Offered || w.Native != "" {
+		t.Fatalf("another agent's accept must be ignored, got %s native=%q", w.State, w.Native)
+	}
+
+	// Revocation: the key stops working at once and the cluster leaves.
+	if code, _ := r.call(r.owner, "POST", "/v1/agents/"+r.agent.Config.Agent+"/revoke", nil); code != http.StatusNoContent {
+		t.Fatalf("revoke: %d", code)
+	}
+	if _, err := r.agent.Step(0); err == nil || !strings.Contains(err.Error(), "401") {
+		t.Fatalf("a revoked agent must be refused, got %v", err)
+	}
+	if _, still := r.m.Fleet.Get("hazel"); still {
+		t.Error("a revoked agent's cluster must leave the fleet")
+	}
+	if w, _ := r.link.Status("w1", 1); w.State != queue.Lost {
+		t.Errorf("work held by a revoked agent is lost, got %s", w.State)
+	}
+}
+
+func TestSilentAgentStopsReceivingAndItsWorkIsReplanned(t *testing.T) {
+	r := newRig(t)
+	r.inst.Hold() // the site is busy: the job waits in its queue
+	r.pull()
+	id := r.submit(jobJSON(1, 60, "hostname"))
+	r.m.Step()
+	r.pull()
+	r.pull()
+	r.want(id, queue.Pending)
+
+	online := r.m.Satisfy(mustSpec(t, jobJSON(1, 60, "hostname")))
+	if len(online) != 1 || online[0].Offline != "" || online[0].FreeNodes == 0 {
+		t.Fatalf("a cluster that is reporting must show what it has: %+v", online)
+	}
+
+	r.advance(4 * hb) // past StaleAfter, before LostAfter
+	if ok, _ := r.link.Placeable("hazel"); ok {
+		t.Fatal("a cluster whose agent is silent must stop taking new work")
+	}
+	// What it last reported is no longer counted on.
+	gone := r.m.Satisfy(mustSpec(t, jobJSON(1, 60, "hostname")))
+	if len(gone) != 1 || !strings.Contains(gone[0].Offline, "no heartbeat") || gone[0].FreeNow || gone[0].FreeNodes != 0 {
+		t.Fatalf("a silent cluster must be shown offline with nothing free: %+v", gone)
+	}
+	if d := r.m.SatisfyDispatchable(mustSpec(t, jobJSON(1, 60, "hostname"))); len(d) != 0 {
+		t.Fatalf("a silent cluster must not be offered to sign a job for: %+v", d)
+	}
+	waiting := r.submit(jobJSON(1, 60, "hostname"))
+	r.m.Step()
+	if j := r.want(waiting, queue.Submitted); !strings.Contains(j.Note, "no heartbeat") {
+		t.Fatalf("a job with only an offline cluster to go to must wait and say why: %q", j.Note)
+	}
+	r.m.Step()
+	r.want(id, queue.Pending) // not lost yet
+
+	r.advance(5 * hb)
+	r.m.Step()
+	r.m.Step()
+	j := r.job(id)
+	if j.State == queue.Pending || j.State == queue.Running {
+		t.Fatalf("work on a silent agent must not stay %s", j.State)
+	}
+	// When the agent comes back it is told to stop the job it still has.
+	r.pull()
+	if jobs := r.inst.WaitCount(1); r.inst.WaitResult(jobs[0].ID) != "CANCELED" {
+		t.Fatalf("the returning agent must be told to cancel the superseded attempt: %+v", r.inst.Jobs())
+	}
+	// And one heartbeat is enough to be back: its resources count again and
+	// the job that waited for it goes out.
+	if back := r.m.Satisfy(mustSpec(t, jobJSON(1, 60, "hostname"))); len(back) != 1 || back[0].Offline != "" {
+		t.Fatalf("a cluster heard from again must be online: %+v", back)
+	}
+	r.m.Step()
+	if j := r.job(waiting); j.State == queue.Submitted {
+		t.Fatalf("the waiting job must be sent once its cluster is back: %s (%s)", j.State, j.Note)
+	}
+}
+
+// Right after enrollment, or after the control plane restarts, a cluster is in
+// the fleet before its agent has said what it has. A job submitted in that
+// window must wait for the report, not be failed as impossible.
+func TestJobWaitsForAClusterThatHasNotReportedYet(t *testing.T) {
+	r := newRig(t)
+	id := r.submit(jobJSON(1, 60, "hostname"))
+	r.m.Step()
+	j := r.want(id, queue.Submitted)
+	if !strings.Contains(j.Note, "no resource report yet from hazel") {
+		t.Errorf("the job should say what it is waiting for: %q", j.Note)
+	}
+	r.pull() // the heartbeat arrives; the same pass can now place it
+	r.want(id, queue.Offered)
+}
+
+func TestUserCancelReachesTheSite(t *testing.T) {
+	r := newRig(t)
+	r.inst.Hold()
+	r.pull()
+	id := r.submit(jobJSON(1, 60, "sleep", "300"))
+	r.m.Step()
+	r.pull()
+	r.pull()
+	r.want(id, queue.Pending)
+	if code, _ := r.call(r.owner, "POST", "/v1/jobs/"+id+"/cancel", nil); code != http.StatusOK {
+		t.Fatalf("cancel: %d", code)
+	}
+	r.want(id, queue.Cancelled)
+	r.pull()
+	if jobs := r.inst.WaitCount(1); r.inst.WaitResult(jobs[0].ID) != "CANCELED" {
+		t.Fatalf("the cancel must reach the scheduler: %+v", r.inst.Jobs())
+	}
+}
+
+func TestAgentRefusesUnsafeFiles(t *testing.T) {
+	r := newRig(t)
+	if err := os.Chmod(filepath.Join(r.dir, "policy.json"), 0o666); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := siteagent.Open(r.dir, r.flux, nil); err == nil {
+		t.Error("a policy file others can write must stop the agent")
+	}
+	_ = os.Chmod(filepath.Join(r.dir, "policy.json"), 0o600)
+	if err := os.WriteFile(filepath.Join(r.dir, "policy.json"), []byte(`{"principals":["`+identity.EncodePublic(r.pub)+`"]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := siteagent.Open(r.dir, r.flux, nil); err == nil {
+		t.Error("a policy with no limits must be refused, not read as unlimited")
+	}
+}
+
+// step is one pull by some other agent of the rig.
+func (r *rig) step(a *siteagent.Agent) {
+	r.t.Helper()
+	if _, err := a.Step(0); err != nil {
+		r.t.Fatalf("agent %s step: %v", a.Config.Cluster, err)
+	}
+}
+
+// A job is signed for one site unless the user says otherwise, and then it is
+// never placed anywhere else: when that site is lost it waits for that site or fails, where
+// the user can see it; it is not quietly started a second time on another site
+// while the first may still be running it. Signed for any site, the same job
+// is moved.
+func TestJobSignedForOneSiteNeverMoves(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		sites []string
+		moves bool
+	}{
+		{"signed for hazel", []string{"hazel"}, false},
+		{"signed for any site", nil, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newRig(t)
+			r.inst.Hold() // hazel is busy: the job it is given waits there
+			birchFlux, birchInst := site(t, 1)
+			birch := r.enroll("birch", filepath.Join(t.TempDir(), "birch"), birchFlux)
+			r.pull()
+			r.step(birch)
+
+			var id string
+			if tc.sites != nil {
+				id = r.submitFor(jobJSON(1, 60, "hostname"), tc.sites...)
+			} else {
+				// Signed for anywhere, it could start on either. Hold birch
+				// back so it starts on hazel, as the bound job does.
+				r.advance(4 * hb)
+				r.pull()
+				id = r.submit(jobJSON(1, 60, "hostname"))
+			}
+			r.m.Step()
+			r.pull()
+			r.pull()
+			if j := r.want(id, queue.Pending); j.ClusterID != "hazel" {
+				t.Fatalf("the job should have started on hazel, got %s", j.ClusterID)
+			}
+			if tc.sites != nil && len(r.job(id).Sites) != 1 {
+				t.Fatalf("the job must remember the sites it was signed for: %v", r.job(id).Sites)
+			}
+
+			// hazel goes silent for good; birch stays healthy.
+			for i := 0; i < 10; i++ {
+				r.advance(hb)
+				r.step(birch)
+				r.m.Step()
+			}
+			for i := 0; i < 3; i++ {
+				r.step(birch)
+				r.m.Step()
+			}
+			j := r.job(id)
+			if tc.moves {
+				if j.ClusterID != "birch" {
+					t.Fatalf("a job signed for any site should move to birch: on %q, state %s (%s)", j.ClusterID, j.State, j.Note)
+				}
+				birchInst.WaitCount(1)
+				if n := birchInst.Count(); n != 1 {
+					t.Fatalf("the moved job should be in birch's queue once, flux has %d", n)
+				}
+				return
+			}
+			if n := birchInst.Count(); n != 0 {
+				t.Fatalf("a job signed for hazel reached birch's scheduler (%d jobs)", n)
+			}
+			// It waits for its own site (or fails there); either way it says
+			// which site, and it is not running anywhere else.
+			if j.State.InFlight() || j.ClusterID == "birch" || !strings.Contains(j.Note, "hazel") {
+				t.Fatalf("a job signed for a site that is gone must wait for it or fail, not move: on %q, state %s (%s)", j.ClusterID, j.State, j.Note)
+			}
+		})
+	}
+
+	// And a job signed for a site that cannot hold it says so.
+	r := newRig(t)
+	r.pull()
+	id := r.submitFor(jobJSON(64, 60, "hostname"), "hazel")
+	r.m.Step()
+	if j := r.want(id, queue.Failed); !strings.Contains(j.Note, "signed for hazel only") {
+		t.Errorf("the job should say it was bound to a site that cannot run it: %q", j.Note)
+	}
+	// One signed for a site that has not joined yet waits for it.
+	id = r.submitFor(jobJSON(1, 60, "hostname"), "not-yet")
+	r.m.Step()
+	if j := r.want(id, queue.Submitted); !strings.Contains(j.Note, "not-yet") {
+		t.Errorf("the job should wait for its site: %q", j.Note)
+	}
+}
+
+// The two kinds of resource, side by side, on each placement engine. An
+// allocation we own is modelled exactly: it is used first, it fills, and the
+// control plane knows when it is full without asking. A shared site is only
+// ever offered work; whether it has room is its scheduler's business.
+func TestOwnedAllocationIsExactAndComesFirst(t *testing.T) {
+	engines := map[string]func() matcher.Matcher{
+		"sim": func() matcher.Matcher {
+			m := matcher.NewSim(nil)
+			return matcher.Compose(m, m)
+		},
+		"matchbox+foldmatch": func() matcher.Matcher {
+			feas, err := matcher.NewMatchbox(nil, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			place, err := matcher.NewFold(nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return matcher.Compose(feas, place)
+		},
+	}
+	for name, mk := range engines {
+		t.Run(name, func(t *testing.T) {
+			r := newRigWith(t, mk())
+			// The allocation is the worse fit for a one-node job (8 nodes
+			// against hazel's 4), so only being ours puts it first.
+			const size = 8
+			allocFlux, allocInst := site(t, size)
+			allocInst.Hold() // jobs sent there wait until the test lets them run
+			alloc := r.enrollAs("alloc", filepath.Join(t.TempDir(), "alloc"), allocFlux, true)
+			r.pull()
+			r.step(alloc)
+			if cg, _ := r.m.Fleet.Get("alloc"); !cg.Reserves() {
+				t.Fatal("an owned allocation must be allocated from")
+			}
+
+			var ids []string
+			for i := 0; i < size; i++ {
+				id := r.submitFor(jobJSON(1, 60, "hostname"))
+				r.m.Step()
+				if j := r.want(id, queue.Offered); j.ClusterID != "alloc" {
+					t.Fatalf("job %d went to %s; the owned allocation has room and comes first", i, j.ClusterID)
+				}
+				ids = append(ids, id)
+			}
+			// It is full, and we know it: the next job goes to the shared site.
+			over := r.submitFor(jobJSON(1, 60, "hostname"))
+			r.m.Step()
+			if j := r.want(over, queue.Offered); j.ClusterID != "hazel" {
+				t.Fatalf("the allocation is full; overflow should go to the shared site, got %s", j.ClusterID)
+			}
+			// The shared site, by contrast, is offered work with no limit kept here.
+			for i := 0; i < 6; i++ {
+				id := r.submitFor(jobJSON(1, 60, "hostname"), "hazel")
+				r.m.Step()
+				r.want(id, queue.Offered)
+			}
+
+			// A job bound to the full allocation waits. It is not offered, so
+			// the site never has to turn it down.
+			bound := r.submitFor(jobJSON(1, 60, "hostname"), "alloc")
+			r.m.Step()
+			if j := r.want(bound, queue.Submitted); !strings.Contains(j.Note, "none with free capacity") {
+				t.Fatalf("a job for a full allocation should wait for room: %q", j.Note)
+			}
+			// The jobs the allocation took finish; the waiting job gets a node.
+			r.step(alloc)
+			r.step(alloc)
+			r.m.Step()
+			r.want(ids[0], queue.Pending)
+			allocInst.Release()
+			for _, j := range allocInst.WaitCount(1) {
+				if res := allocInst.WaitResult(j.ID); res != "COMPLETED" {
+					t.Fatalf("job %s in the allocation ended %s", j.ID, res)
+				}
+			}
+			r.step(alloc)
+			r.step(alloc)
+			r.m.Step()
+			r.m.Step()
+			if j := r.job(bound); j.State != queue.Offered || j.ClusterID != "alloc" {
+				t.Fatalf("after a job ends the waiting one should be placed on the allocation: %s on %q (%s)", j.State, j.ClusterID, j.Note)
+			}
+		})
+	}
+}
+
+// The user, at the site, asks the site scheduler for an allocation. Nothing
+// else is needed: the agent already running there reports it, and once the
+// site starts it the allocation is a cluster of its own in the fleet, ours,
+// exactly modelled, and used before any shared queue.
+func TestAllocationMadeAtTheSiteBecomesAPriorityCluster(t *testing.T) {
+	sim := matcher.NewSim(nil)
+	r := newRigWith(t, matcher.Compose(sim, sim))
+	birchFlux, birchInst := site(t, 4)
+	dir := filepath.Join(t.TempDir(), "birch")
+	birch := r.enrollAs("birch", dir, birchFlux, false,
+		protocol.ScopeReport, protocol.ScopeAcceptWork, protocol.ScopeAllocate)
+	if !strings.Contains(strings.Join(birch.Config.Scopes, ","), protocol.ScopeAllocate) {
+		t.Fatalf("the agent should know it may add allocations: %v", birch.Config.Scopes)
+	}
+	// A heartbeat is only taken if it is newer than the last, so time moves.
+	step := func() { r.advance(time.Second); r.step(birch) }
+	pull := func() { r.advance(time.Second); r.pull() }
+	pull()
+	step()
+
+	birchInst.Hold() // the site does not start the allocation yet
+	a, err := siteagent.NewAllocation(dir, birchFlux, siteagent.AllocRequest{Name: "a1", Nodes: 2, Walltime: time.Hour}, r.clock())
+	if err != nil {
+		t.Fatal(err)
+	}
+	birchInst.WaitState(a.Native, "SCHED")
+	if _, err := siteagent.NewAllocation(dir, birchFlux, siteagent.AllocRequest{Name: "a1", Nodes: 2, Walltime: time.Hour}, r.clock()); err == nil {
+		t.Fatal("two allocations must not share a name")
+	}
+	// The site has not started it: it is known, and not yet a cluster.
+	step()
+	if _, in := r.m.Fleet.Get("birch.a1"); in {
+		t.Fatal("an allocation that has not started must not be in the fleet")
+	}
+	if got := r.link.Allocations(birch.Config.Agent); len(got) != 1 || got[0].State != protocol.AllocPending {
+		t.Fatalf("the control plane should know a pending allocation: %+v", got)
+	}
+
+	// The site starts it: a batch job, with a Flux instance of its own on
+	// the two nodes. The agent reports it once that instance answers.
+	birchInst.Release()
+	birchInst.WaitState(a.Native, "RUN")
+	for deadline := time.Now().Add(60 * time.Second); ; time.Sleep(100 * time.Millisecond) {
+		step() // reports it running, with its graph
+		if _, in := r.m.Fleet.Get("birch.a1"); in {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the running allocation never joined the fleet")
+		}
+	}
+	within, err := birchFlux.Within(a.Native)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inner := fluxtest.At(t, within.(siteagent.Flux).URI)
+	inner.Hold() // jobs sent into the allocation wait until the test lets them run
+	cg, in := r.m.Fleet.Get("birch.a1")
+	if !in || !cg.Reserves() || cg.Cfg("site") != "birch" {
+		t.Fatalf("a running allocation is an owned cluster of the fleet: in=%v cfg=%v", in, cg.Config)
+	}
+	if ok, why := r.link.Placeable("birch.a1"); !ok {
+		t.Fatalf("it should take work: %s", why)
+	}
+
+	// Jobs go into it first, through the same agent, to ITS scheduler.
+	first := r.submit(jobJSON(1, 60, "hostname"))
+	forSite := r.submitFor(jobJSON(1, 600, "sleep", "600"), "birch") // signed for the site covers its allocation
+	r.m.Step()
+	for _, id := range []string{first, forSite} {
+		if j := r.want(id, queue.Offered); j.ClusterID != "birch.a1" {
+			t.Fatalf("job %s went to %s; the allocation has room and comes first", id, j.ClusterID)
+		}
+	}
+	// Two nodes, two jobs: it is full and we know it. The next goes to a shared queue.
+	over := r.submit(jobJSON(1, 60, "hostname"))
+	r.m.Step()
+	if j := r.want(over, queue.Offered); j.ClusterID == "birch.a1" {
+		t.Fatal("the allocation is full; a third job must not be put on it")
+	}
+	step()
+	step()
+	pull()
+	pull()
+	r.m.Step()
+	r.want(first, queue.Pending)
+	inner.WaitCount(2)
+	if n := inner.Count(); n != 2 {
+		t.Fatalf("both jobs should be in the allocation's own scheduler, got %d", n)
+	}
+	// The site's own queue holds the allocation itself, and nothing else
+	// unless the overflow job was sent there.
+	if n := birchInst.Count(); n != 1 && r.job(over).ClusterID != "birch" {
+		t.Fatalf("a job for the allocation reached the site's shared queue (%d jobs there)", n)
+	}
+	// The allocation runs them: the short one ends, the long one keeps going.
+	inner.Release()
+	inner.WaitFor("one job completed and the other running", func(jobs []fluxtest.Job) bool {
+		done, running := 0, 0
+		for _, j := range jobs {
+			switch {
+			case j.Result == "COMPLETED":
+				done++
+			case j.State == "RUN":
+				running++
+			}
+		}
+		return done == 1 && running == 1
+	})
+	step()
+	step()
+	r.m.Step()
+	r.want(first, queue.Completed)
+	r.want(forSite, queue.Running)
+
+	// A job that would outlive the allocation is not started in it.
+	long := r.submitFor(jobJSON(1, 7200, "hostname"), "birch.a1")
+	r.m.Step()
+	if j := r.want(long, queue.Submitted); !strings.Contains(j.Note, "the allocation ends in") {
+		t.Fatalf("a job longer than the allocation should wait and say why: %q", j.Note)
+	}
+	if code, _ := r.call(r.owner, "POST", "/v1/jobs/"+long+"/cancel", nil); code >= 300 {
+		t.Fatalf("cancel: %d", code)
+	}
+
+	// The site takes the nodes back while a job is still in there. The
+	// cluster leaves the fleet and the job is planned again, not left hanging
+	// and not failed: it was signed for the site, so the shared queue takes it.
+	if err := siteagent.ReleaseAllocation(dir, birchFlux, "a1"); err != nil {
+		t.Fatal(err)
+	}
+	if res := birchInst.WaitResult(a.Native); res != "CANCELED" {
+		t.Fatalf("the released allocation ended %s at the site", res)
+	}
+	step()
+	if _, in := r.m.Fleet.Get("birch.a1"); in {
+		t.Fatal("an allocation that ended must leave the fleet")
+	}
+	r.m.Step()
+	r.m.Step()
+	if j := r.job(forSite); j.ClusterID != "birch" || j.State != queue.Offered {
+		t.Fatalf("the job that lost its allocation should be offered to the site's queue: %s on %q (%s)", j.State, j.ClusterID, j.Note)
+	}
+	if len(r.link.Allocations(birch.Config.Agent)) != 0 {
+		t.Fatal("the control plane must forget an allocation that ended")
+	}
+}
+
+// Adding clusters is a permission. An agent enrolled without it can report
+// allocations all it likes; none of them joins the fleet.
+func TestAllocationsNeedTheScope(t *testing.T) {
+	r := newRig(t) // hazel: report and accept_work only
+	r.pull()
+	a, err := siteagent.NewAllocation(r.dir, r.flux, siteagent.AllocRequest{Name: "a1", Nodes: 2, Walltime: time.Hour}, r.clock())
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.inst.WaitState(a.Native, "RUN") // the site starts it; the agent may still not add it
+	r.advance(time.Second)
+	r.pull()
+	r.advance(time.Second)
+	r.pull()
+	if _, in := r.m.Fleet.Get("hazel.a1"); in {
+		t.Fatal("an agent without the allocate scope must not be able to add a cluster")
+	}
+	if len(r.link.Allocations(r.agent.Config.Agent)) != 0 {
+		t.Fatal("its allocations must not be recorded either")
+	}
+	// It still does its ordinary work.
+	id := r.submit(jobJSON(1, 60, "hostname"))
+	r.m.Step()
+	if j := r.want(id, queue.Offered); j.ClusterID != "hazel" {
+		t.Fatalf("got %s", j.ClusterID)
+	}
+}
+
+func mustSpec(t *testing.T, raw []byte) jobspec.Jobspec {
+	t.Helper()
+	var js jobspec.Jobspec
+	if err := json.Unmarshal(raw, &js); err != nil {
+		t.Fatal(err)
+	}
+	return js
+}
+
+// The files in an agent directory are replaced by rename, so a directory that
+// others can write is as bad as a policy file that others can write.
+func TestAgentRefusesADirectoryOthersCanWrite(t *testing.T) {
+	r := newRig(t)
+	if _, err := siteagent.Open(r.dir, r.flux, nil); err != nil {
+		t.Fatalf("a private agent directory must open: %v", err)
+	}
+	for _, mode := range []os.FileMode{0o770, 0o707, 0o777} {
+		if err := os.Chmod(r.dir, mode); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := siteagent.Open(r.dir, r.flux, nil); err == nil {
+			t.Errorf("an agent directory with mode %04o must be refused", mode)
+		}
+	}
+	_ = os.Chmod(r.dir, 0o700)
+
+	// The agent key is held to the same standard as a user key.
+	if err := os.Chmod(filepath.Join(r.dir, "agent.key"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := siteagent.Open(r.dir, r.flux, nil); err == nil {
+		t.Error("an agent key others can read must stop the agent")
+	}
+	if _, err := siteagent.Open(t.TempDir(), r.flux, nil); err == nil {
+		t.Error("a directory that was never enrolled must not open")
+	}
+	if _, err := siteagent.ReadConfig(t.TempDir()); err == nil {
+		t.Error("a directory that was never enrolled has no config")
+	}
+	if cfg, err := siteagent.ReadConfig(r.dir); err != nil || cfg.Cluster != "hazel" || cfg.Agent == "" {
+		t.Errorf("config of an enrolled directory: %+v %v", cfg, err)
+	}
+}
+
+// Init must not leave anything behind, or spend the token, when it is given
+// something it will not use.
+func TestAgentInitRefusesBadInput(t *testing.T) {
+	r := newRig(t)
+	secret, _, err := r.link.Enroll(agentlink.EnrollRequest{Cluster: "birch", Manager: "flux"}, "k")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub := identity.EncodePublic(r.pub)
+	good := protocol.Bootstrap{URL: r.srv.URL, Secret: secret}.Encode()
+	remote := protocol.Bootstrap{URL: "http://control.example.org", Secret: secret}.Encode()
+	for name, opt := range map[string]siteagent.InitOptions{
+		"not a principal":         {Token: good, Principal: "nobody", AllowPlainHTTP: true},
+		"not a token":             {Token: "hello", Principal: pub, AllowPlainHTTP: true},
+		"plain http, not allowed": {Token: good, Principal: pub},
+		"plain http, remote host": {Token: remote, Principal: pub, AllowPlainHTTP: true},
+		"wrong secret":            {Token: protocol.Bootstrap{URL: r.srv.URL, Secret: "guess"}.Encode(), Principal: pub, AllowPlainHTTP: true},
+	} {
+		opt.Dir = filepath.Join(t.TempDir(), "agent")
+		if _, err := siteagent.Init(opt); err == nil {
+			t.Errorf("%s: init must fail", name)
+		}
+		if _, err := os.Stat(filepath.Join(opt.Dir, "agent.key")); err == nil {
+			t.Errorf("%s: a failed init must not leave a key behind", name)
+		}
+	}
+	// A directory that already holds an agent is never reused.
+	if _, err := siteagent.Init(siteagent.InitOptions{Dir: r.dir, Token: good, Principal: pub, AllowPlainHTTP: true}); err == nil {
+		t.Error("init over an existing agent must be refused")
+	}
+	// None of that spent the token: the principal can also be a key file.
+	keyFile := filepath.Join(t.TempDir(), "owner.pub")
+	if err := os.WriteFile(keyFile, []byte(pub+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(t.TempDir(), "birch")
+	cfg, err := siteagent.Init(siteagent.InitOptions{Dir: dir, Token: good, Principal: keyFile, AllowPlainHTTP: true})
+	if err != nil || cfg.Cluster != "birch" {
+		t.Fatalf("init with a key file: %+v %v", cfg, err)
+	}
+	for _, name := range []string{"agent.key", "config.json", "policy.json"} {
+		if info, err := os.Stat(filepath.Join(dir, name)); err != nil || info.Mode().Perm()&0o077 != 0 {
+			t.Errorf("%s must exist and be private: %v", name, err)
+		}
+	}
+	if info, err := os.Stat(dir); err != nil || info.Mode().Perm() != 0o700 {
+		t.Errorf("the agent directory must be 0700: %v", info.Mode().Perm())
+	}
+}
+
+// Run is the loop `fluxq agent run` sits in: it pulls until told to stop, and
+// a control plane that is unreachable is retried, not fatal.
+func TestRunPullsUntilStopped(t *testing.T) {
+	r := newRig(t)
+	r.agent.Config.HeartbeatS = 1
+	stop := make(chan struct{})
+	done := make(chan error, 1)
+	go func() { done <- r.agent.Run(stop) }()
+
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		if ok, _ := r.link.Placeable("hazel"); ok {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the running agent never reported its resources")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	// The control plane goes away; the agent keeps trying and stops when asked.
+	r.srv.Close()
+	time.Sleep(300 * time.Millisecond)
+	close(stop)
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("run: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the agent did not stop")
+	}
+}

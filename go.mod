@@ -1,9 +1,11 @@
 module github.com/converged-computing/fluxq
 
-go 1.25.0
+go 1.26.0
 
 require (
-	github.com/flux-framework/flux-sched/resource/reapi/bindings/go v0.0.0-20260526195258-f0e815f1f354
+	github.com/converged-computing/foldmatch v0.0.0-20261205173243-c2f5d8240a41
+	github.com/converged-computing/matchbox v0.0.0-20261205173234-934fc7c6d3dc
+	github.com/flux-framework/flux-sched/resource/reapi/bindings/go v0.0.0-20261203172022-7f579376e706
 	github.com/jackc/pgx/v5 v5.10.0
 	github.com/riverqueue/river v0.40.0
 	github.com/riverqueue/river/riverdriver/riverpgxv5 v0.40.0

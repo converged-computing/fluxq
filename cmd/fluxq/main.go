@@ -26,6 +26,8 @@ func usage() {
 
 server:
   fluxq serve [--queue memory|sqlite|postgres] [--dsn DSN] [--addr :8080] [--fleet DIR]
+              [--matcher sim|fluxion|foldmatch] [--feasibility matchbox|...]   # match engines
+              [--heartbeat 15s] [--offline-after D] [--lost-after D]           # site agents: pull interval, and how long silence is tolerated
 
 clusters (edits need --secret / $FLUXQ_SECRET):
   fluxq managers                                                # supported managers + real/emulated dispatch
@@ -36,13 +38,27 @@ clusters (edits need --secret / $FLUXQ_SECRET):
   fluxq cluster subsystem unregister --cluster C --name S
 
 jobs (content is a Flux jobspec file):
-  fluxq submit  --file job.json
+  fluxq submit  --file job.json       # signed by your key; the scheduler picks the cluster (--site A,B limits it)
   fluxq satisfy --file job.json       # dry-run: ranked feasible clusters, allocates nothing
   fluxq jobs
   fluxq job <id>
   fluxq log <id>
+  fluxq cancel <id> | all
 
-Client commands accept --server (default http://localhost:8080).
+identity and site agents (hardened mode: serve --owner-key):
+  fluxq key generate                                  # your user key; signs requests and jobspecs
+  fluxq enroll --cluster N [--manager flux] [--owned] [--allocations]   # prints a single-use enrollment token
+  fluxq agents                                        # enrolled agents and whether they report
+  fluxq agent init --dir D --token T --principal PUB  # on the site: enroll
+  fluxq agent run  --dir D [--once] [--long-poll]     # on the site: pull work, submit, report
+  fluxq agent alloc --dir D --nodes N --time 1h [--name A] [--queue Q] [--bank B]
+                                                      # on the site: get an allocation; it joins the fleet as a priority cluster
+  fluxq agent allocs --dir D                          # on the site: allocations asked for, and their state
+  fluxq agent release --dir D --name A                # on the site: give one back early
+  fluxq agent revoke --id A                           # from your machine: cut an agent off
+
+Client commands accept --server (default http://localhost:8080) and read
+$FLUXQ_KEY (your private key), $FLUXQ_PIN or $FLUXQ_CACERT (server TLS).
 `)
 }
 
@@ -71,6 +87,16 @@ func main() {
 		err = runJob(os.Args[2:])
 	case "log":
 		err = runLog(os.Args[2:])
+	case "cancel":
+		err = runCancel(os.Args[2:])
+	case "key":
+		err = runKey(os.Args[2:])
+	case "enroll":
+		err = runEnroll(os.Args[2:])
+	case "agents":
+		err = runAgents(os.Args[2:])
+	case "agent":
+		err = runAgent(os.Args[2:])
 	case "-h", "--help", "help":
 		usage()
 		return

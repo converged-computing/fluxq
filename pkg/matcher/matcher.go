@@ -42,28 +42,86 @@ type Candidate struct {
 	FreeNodes int      `json:"free_nodes"`
 	Matched   []string `json:"matched,omitempty"` // requested subsystems that satisfied
 	Missing   []string `json:"missing,omitempty"` // requested subsystems (or "containment") that did not
-	Score     float64  `json:"score"`
+	// Owned: the control plane allocates this cluster's resources itself (an
+	// allocation we hold, a cluster we provisioned), so FreeNow is exact. On a
+	// cluster that is not owned, FreeNow only means "worth offering to".
+	Owned bool `json:"owned,omitempty"`
+	// Offline, when set, says why nothing can be sent to the cluster right
+	// now (its agent missed its heartbeats, has not reported yet, ...). What
+	// it last reported is not counted on: FreeNow is false and FreeNodes is 0
+	// until it is heard from again. It can still be Feasible: the job could
+	// run there once it is back.
+	Offline string  `json:"offline,omitempty"`
+	Score   float64 `json:"score"`
 }
 
-// Matcher is the fleet-level match seam.
-type Matcher interface {
-	// Evaluate runs satisfy-only across every cluster (in parallel) and reports
-	// per-cluster feasibility + capacity facts. It allocates NOTHING, so it is
-	// safe to call for /assess and every schedule tick.
+// The match seam is split along the line between what the control plane can
+// only REACH and what it OWNS.
+//
+//   - Evaluator: "where could this job run?" Feasibility over everything
+//     reachable. It holds no job state, so it works for resources somebody
+//     else schedules: a shared site queue, a cloud catalog.
+//   - Allocator: "put this job exactly here." Exact, stateful placement. It is
+//     only ever asked about clusters the control plane owns (an allocation, a
+//     provisioned cluster), because only there is its ledger the truth.
+//   - Membership: clusters and subsystem graphs come and go at runtime.
+//
+// An engine may do one job or both. Compose builds a Matcher from a
+// feasibility engine and a placement engine, so each can be swapped and
+// compared on its own (sim, Fluxion, foldmatch, matchbox).
+
+// Evaluator runs satisfy-only across every cluster and reports per-cluster
+// feasibility and capacity facts. It allocates NOTHING, so it is safe to call
+// for /satisfy and on every schedule tick.
+type Evaluator interface {
 	Evaluate(js jobspec.Jobspec) []Candidate
-	// Allocate commits: MatchAllocate the countable subsystems (containment) on
-	// exactly one chosen cluster. allocated=false with err=nil means "no room on
-	// that cluster right now" (the job stays queued / the manager tries the next
+}
+
+// Allocator commits countable resources on one chosen cluster.
+type Allocator interface {
+	// Allocate: allocated=false with err=nil means "no room on that cluster
+	// right now" (the job stays queued / the manager tries the next
 	// candidate). err is reserved for genuine matcher/transport failures.
 	Allocate(js jobspec.Jobspec, clusterID string) (alloc Allocation, allocated bool, err error)
 	// Free releases a countable allocation.
 	Free(allocID string) error
-	// AddCluster / RemoveCluster manage fleet membership at runtime. A cluster
-	// registers with its containment subsystem (Descriptive=false).
+}
+
+// Membership manages the fleet at runtime.
+type Membership interface {
+	// AddCluster / RemoveCluster: a cluster registers with its containment
+	// subsystem, or empty and has subsystems attached after.
 	AddCluster(cg graph.ClusterGraph) error
 	RemoveCluster(id string) error
-	// AddSubsystem / RemoveSubsystem attach a named subsystem tree to an existing
-	// cluster. descriptive=true means satisfy-only (never allocated).
+	// AddSubsystem / RemoveSubsystem attach a named subsystem tree to an
+	// existing cluster. descriptive=true means satisfy-only (never allocated).
 	AddSubsystem(clusterID, name string, g *graph.JGF, descriptive bool) error
 	RemoveSubsystem(clusterID, name string) error
+}
+
+// Matcher is the whole seam, which is what the manager holds.
+type Matcher interface {
+	Evaluator
+	Allocator
+	Membership
+}
+
+// Feasibility is an engine for the reachable layer.
+type Feasibility interface {
+	Evaluator
+	Membership
+}
+
+// Placement is an engine for the owned layer.
+type Placement interface {
+	Allocator
+	Membership
+}
+
+// Prober is an OPTIONAL Placement capability: say whether a job would fit on
+// an owned cluster right now, without taking anything. Compose uses it to
+// fill a candidate's FreeNow/FreeNodes from the engine that actually holds
+// the allocations.
+type Prober interface {
+	Probe(js jobspec.Jobspec, clusterID string) (freeNow bool, freeNodes int)
 }
