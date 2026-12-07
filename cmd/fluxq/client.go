@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"crypto/ed25519"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -10,9 +11,11 @@ import (
 	"os"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/converged-computing/fluxq/pkg/api"
 	"github.com/converged-computing/fluxq/pkg/graph"
+	"github.com/converged-computing/fluxq/pkg/identity"
 	"github.com/converged-computing/fluxq/pkg/queue"
 )
 
@@ -20,11 +23,13 @@ import (
 
 func httpDoAuth(method, url, secret string, body any) ([]byte, int, error) {
 	var r io.Reader
+	var raw []byte
 	if body != nil {
 		b, err := json.Marshal(body)
 		if err != nil {
 			return nil, 0, err
 		}
+		raw = b
 		r = bytes.NewReader(b)
 	}
 	req, err := http.NewRequest(method, url, r)
@@ -37,7 +42,23 @@ func httpDoAuth(method, url, secret string, body any) ([]byte, int, error) {
 	if secret != "" {
 		req.Header.Set("Authorization", "Bearer "+secret)
 	}
-	resp, err := http.DefaultClient.Do(req)
+	// With a user key every request is signed. An open server ignores the
+	// signature; a hardened one requires it.
+	if priv, _, err := userKey(); err != nil {
+		return nil, 0, err
+	} else if priv != nil {
+		// A signature is not a secret, but what a hardened server answers
+		// can be (an enrollment token). Off this machine it goes over TLS.
+		if err := (identity.ClientOptions{AllowPlainHTTP: true}).CheckURL(url); err != nil {
+			return nil, 0, fmt.Errorf("%s: %w", url, err)
+		}
+		identity.SignRequest(req, raw, identity.KeyID(priv.Public().(ed25519.PublicKey)), priv, time.Now())
+	}
+	client, err := apiClient()
+	if err != nil {
+		return nil, 0, err
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		return nil, 0, fmt.Errorf("%s %s: %w (is `fluxq serve` running?)", method, url, err)
 	}
@@ -338,11 +359,40 @@ func unwrapJobspec(raw []byte) json.RawMessage {
 
 func runSubmit(args []string) error {
 	fs := flag.NewFlagSet("submit", flag.ExitOnError)
+	site := fs.String("site", "", "let only these clusters run the job (comma-separated); default: the scheduler may place it on any cluster that trusts your key")
 	server, js, err := jobFromFile(fs, args)
 	if err != nil {
 		return err
 	}
-	out, _, err := httpDo("POST", server+"/v1/jobs/submit", js)
+	// With a user key the jobspec itself is signed: what reaches a site is
+	// what was in this file, and the control plane cannot change it.
+	var body any = js
+	if priv, _, err := userKey(); err != nil {
+		return err
+	} else if priv != nil {
+		// Where the job runs is the scheduler's choice, made after this
+		// signature and possibly more than once (a site declines, goes
+		// offline, or a better one appears), so by default the signature
+		// names no site. Each site still runs a signature at most once.
+		// --site narrows it to clusters you name.
+		var sites []string
+		for _, s := range strings.Split(*site, ",") {
+			if s = strings.TrimSpace(s); s != "" {
+				sites = append(sites, s)
+			}
+		}
+		signed, err := identity.SignJobspec(priv, js, identity.SignOptions{Sites: sites})
+		if err != nil {
+			return err
+		}
+		body = signed
+		if len(sites) > 0 {
+			fmt.Fprintf(os.Stderr, "signed; may run only on: %s\n", strings.Join(sites, ", "))
+		} else {
+			fmt.Fprintln(os.Stderr, "signed; the scheduler picks the cluster (see `fluxq jobs`)")
+		}
+	}
+	out, _, err := httpDo("POST", server+"/v1/jobs/submit", body)
 	if err != nil {
 		return err
 	}
@@ -366,6 +416,7 @@ func runSatisfy(args []string) error {
 		FreeNodes int      `json:"free_nodes"`
 		Matched   []string `json:"matched"`
 		Score     float64  `json:"score"`
+		Offline   string   `json:"offline"`
 	}
 	if err := json.Unmarshal(out, &cands); err != nil {
 		return err
@@ -376,6 +427,12 @@ func runSatisfy(args []string) error {
 	}
 	fmt.Printf("%-16s %-7s %-8s %-6s %s\n", "CLUSTER", "SCORE", "FREE-NOW", "FREE", "MATCHED")
 	for _, c := range cands {
+		if c.Offline != "" {
+			// Could run there, but nothing can be sent now; what it last
+			// reported is not shown as if it were current.
+			fmt.Printf("%-16s %-7s %-8s %-6s %s\n", c.Cluster, "-", "-", "-", c.Offline)
+			continue
+		}
 		fmt.Printf("%-16s %-7.2f %-8v %-6d %s\n", c.Cluster, c.Score, c.FreeNow, c.FreeNodes, strings.Join(c.Matched, ","))
 	}
 	return nil
@@ -427,6 +484,23 @@ func runJob(args []string) error {
 		return fmt.Errorf("usage: fluxq job <id>")
 	}
 	out, _, err := httpDo("GET", server+"/v1/jobs/"+id, nil)
+	if err != nil {
+		return err
+	}
+	fmt.Println(strings.TrimSpace(string(out)))
+	return nil
+}
+
+func runCancel(args []string) error {
+	server, id := idArg(args)
+	if id == "" {
+		return fmt.Errorf("usage: fluxq cancel <id>   (or: fluxq cancel all)")
+	}
+	path := "/v1/jobs/" + id + "/cancel"
+	if id == "all" {
+		path = "/v1/jobs/cancel"
+	}
+	out, _, err := httpDo("POST", server+path, nil)
 	if err != nil {
 		return err
 	}

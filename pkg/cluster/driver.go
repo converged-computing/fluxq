@@ -40,6 +40,16 @@ type Driver interface {
 	Logs(target graph.ClusterGraph, handle string) (string, error)
 }
 
+// JobSubmitter is an OPTIONAL driver capability: take the tracked job itself
+// instead of an artifact rendered from it, and say what state that leaves the
+// job in. A driver that reaches its cluster through a site agent implements
+// this: it has nothing to render (the site renders what the user signed) and
+// the job is only OFFERED, not running, when Submit returns. When a driver
+// implements it the manager skips transform and validation and calls this.
+type JobSubmitter interface {
+	SubmitJob(target graph.ClusterGraph, j queue.Job) (handle string, state queue.State, err error)
+}
+
 // Discoverer is an OPTIONAL driver capability: introspect a cluster's nodes into
 // backend-neutral NodeFacts. A backend that can't introspect simply does not
 // implement it — discovery is dispatched by type-assertion, never by manager

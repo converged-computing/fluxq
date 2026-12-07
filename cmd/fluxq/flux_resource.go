@@ -19,82 +19,20 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
-	"strconv"
 	"strings"
 
 	"github.com/converged-computing/fluxq/pkg/graph"
+	"github.com/converged-computing/fluxq/pkg/siteagent"
 )
 
-// rv1 is the subset of the RFC 20 (R version 1) resource set we need.
-type rv1 struct {
-	Execution struct {
-		RLite []struct {
-			Rank     string `json:"rank"`
-			Children struct {
-				Core string `json:"core"`
-				GPU  string `json:"gpu"`
-			} `json:"children"`
-		} `json:"R_lite"`
-	} `json:"execution"`
-}
-
-// idsetCount counts members of a flux idset ("0", "0-7", "0-3,8-11").
-func idsetCount(s string) int {
-	s = strings.TrimSpace(s)
-	if s == "" {
-		return 0
-	}
-	n := 0
-	for _, part := range strings.Split(s, ",") {
-		if part == "" {
-			continue
-		}
-		if i := strings.IndexByte(part, '-'); i >= 0 {
-			lo, e1 := strconv.Atoi(strings.TrimSpace(part[:i]))
-			hi, e2 := strconv.Atoi(strings.TrimSpace(part[i+1:]))
-			if e1 == nil && e2 == nil && hi >= lo {
-				n += hi - lo + 1
-			}
-		} else if _, err := strconv.Atoi(part); err == nil {
-			n++
-		}
-	}
-	return n
-}
-
 // fluxContainmentGroups runs `flux resource R` and folds RV1 into NodeSpec
-// groups (nodes with the same cores/gpus shape are merged into one group).
+// groups. The parsing is shared with the site agent.
 func fluxContainmentGroups() ([]graph.NodeSpec, error) {
 	out, err := exec.Command("flux", "resource", "R").Output()
 	if err != nil {
 		return nil, fmt.Errorf("run `flux resource R` (are you inside a flux instance? try `flux start`): %w", err)
 	}
-	var r rv1
-	if err := json.Unmarshal(out, &r); err != nil {
-		return nil, fmt.Errorf("parse RV1 from `flux resource R`: %w", err)
-	}
-	type sig struct{ cores, gpus int }
-	var order []sig
-	count := map[sig]int{}
-	for _, e := range r.Execution.RLite {
-		nodes := idsetCount(e.Rank)
-		if nodes == 0 {
-			nodes = 1 // a bare rank with no range is a single node
-		}
-		s := sig{cores: idsetCount(e.Children.Core), gpus: idsetCount(e.Children.GPU)}
-		if _, ok := count[s]; !ok {
-			order = append(order, s)
-		}
-		count[s] += nodes
-	}
-	if len(order) == 0 {
-		return nil, fmt.Errorf("no resources found in RV1 (empty R_lite)")
-	}
-	groups := make([]graph.NodeSpec, 0, len(order))
-	for _, s := range order {
-		groups = append(groups, graph.NodeSpec{Count: count[s], Cores: s.cores, GPUs: s.gpus})
-	}
-	return groups, nil
+	return siteagent.ParseRV1(out)
 }
 
 func subsystemFromFlux(args []string) error {

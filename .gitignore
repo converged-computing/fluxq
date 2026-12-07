@@ -5,3 +5,10 @@ jobspecs
 manifests
 .env
 *.sqlite3
+flux-*.out
+*.rej
+
+# slide decks and their figures stay local; only docs/design/fluxq-architecture.png is tracked
+docs/design/figures/
+docs/design/*.pptx
+docs/design/build_deck.py

@@ -2,7 +2,12 @@
 # `--memory` (or `make run-memory`) for an offline run with no database.
 # `make fluxion` = REAL Fluxion matcher (inside the flux-sched .devcontainer).
 FLUX_SCHED_ROOT ?= /opt/flux-sched
-REAPI_BINDINGS  ?= github.com/flux-framework/flux-sched/resource/reapi/bindings/go@v0.0.0-20260526195258-f0e815f1f354
+# The flux-sched release everything is pinned to. REAPI_BINDINGS is the Go
+# pseudo-version of the commit that tag points at; Dockerfile.base builds the
+# same tag. Bump them together, then rebuild and push the base image.
+FLUX_SCHED_VERSION ?= 0.58.0
+FLUXQ_BASE_IMAGE ?= ghcr.io/converged-computing/fluxq-base:flux-sched-$(FLUX_SCHED_VERSION)
+REAPI_BINDINGS  ?= github.com/flux-framework/flux-sched/resource/reapi/bindings/go@v0.0.0-20261203172022-7f579376e706
 DATABASE_URL    ?= postgres://fluxq:fluxq@localhost:5432/fluxq
 export DATABASE_URL
 
@@ -12,7 +17,7 @@ BUILDENVVAR = CGO_CFLAGS="-I$(FLUX_SCHED_ROOT)" \
     -lflux-idset -lstdc++ -lczmq -ljansson -lhwloc -lboost_system -lflux-hostlist \
     -lboost_graph -lyaml-cpp"
 
-.PHONY: all data test build run run-memory fluxion fluxion-test fluxcore fluxcore-test bench fluxion-bench db-up db-down clean
+.PHONY: base-image all data test build run run-memory fluxion fluxion-test fluxcore fluxcore-test flux-test agent-e2e bench fluxion-bench db-up db-down clean
 .DEFAULT_GOAL := build
 
 all:             ## full build: REAL matcher + REAL flux dispatch (-tags fluxion,fluxcore); needs the flux-sched devcontainer
@@ -51,6 +56,13 @@ fluxcore:        ## build with REAL libflux dispatch (-tags fluxcore); k8s dispa
 fluxcore-test:   ## test libflux dispatch against a live broker (needs flux)
 	flux start bash -c 'go test -tags fluxcore -run Flux -v ./pkg/cluster/'
 
+flux-test:       ## site agent and CLI tests against real Flux: each test starts its own instance (needs flux)
+	FLUXQ_REQUIRE_FLUX=1 go test -race -count=1 ./internal/... ./pkg/siteagent/ ./cmd/fluxq/
+
+agent-e2e:       ## site agent end to end: real binary, TLS, real Flux as the site (needs flux; no cgo)
+	mkdir -p bin && CGO_ENABLED=0 go build -o bin/fluxq ./cmd/fluxq
+	flux start --test-size=4 bash hack/e2e-agent.sh
+
 bench:           ## SimMatcher match benchmarks (offline, no toolchain)
 	@go test -run x -bench . -benchmem ./pkg/matcher/ > /tmp/fluxq-bench.txt 2>&1 || (cat /tmp/fluxq-bench.txt; exit 1)
 	@go run ./cmd/fluxq-benchfmt /tmp/fluxq-bench.txt
@@ -60,6 +72,10 @@ fluxion-bench:   ## real Fluxion match benchmarks (inside .devcontainer); compar
 	@export $(BUILDENVVAR); go test -tags fluxion -run x -bench . -benchmem ./pkg/matcher/ > /tmp/fluxq-bench.txt 2>&1 || (cat /tmp/fluxq-bench.txt; exit 1)
 	@go run ./cmd/fluxq-benchfmt /tmp/fluxq-bench.txt
 
+base-image:      ## build the base image (flux-core + pinned flux-sched + Go) that CI, the release image and the devcontainer start from
+	docker build --build-arg FLUX_SCHED_VERSION=$(FLUX_SCHED_VERSION) -t $(FLUXQ_BASE_IMAGE) - < Dockerfile.base
+	@echo "built $(FLUXQ_BASE_IMAGE); push it with: docker push $(FLUXQ_BASE_IMAGE)"
+
 db-up:           ## initialize + start a local Postgres and create the fluxq db/role
 	@PGBIN=$$(ls -d /usr/lib/postgresql/*/bin | head -1); \
 	[ -d /var/lib/pgdata/base ] || (sudo mkdir -p /var/lib/pgdata && sudo chown postgres:postgres /var/lib/pgdata && sudo -u postgres "$$PGBIN/initdb" -D /var/lib/pgdata); \
@@ -68,7 +84,7 @@ db-up:           ## initialize + start a local Postgres and create the fluxq db/
 	sudo -u postgres psql -tc "SELECT 1 FROM pg_database WHERE datname='fluxq'" | grep -q 1 || sudo -u postgres psql -c "CREATE DATABASE fluxq OWNER fluxq"
 
 kind-up:          ## create a local kind cluster (context: kind-fluxq) for k8s dispatch
-	kind create cluster --config .devcontainer/kind-config.yaml
+	kind create cluster --config .devcontainer/default/kind-config.yaml
 
 kind-down:        ## delete the local kind cluster
 	kind delete cluster --name fluxq

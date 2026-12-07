@@ -1,6 +1,7 @@
-# fluxq devcontainer: real Fluxion (flux-sched at /opt/flux-sched) AND Postgres
-# for the default river-backed queue.
-FROM vanessa/fluxion-quantum:latest
+# fluxq devcontainer: real Fluxion (a pinned flux-sched release at
+# /opt/flux-sched, from Dockerfile.base) AND Postgres for the default
+# river-backed queue.
+FROM ghcr.io/converged-computing/fluxq-base:flux-sched-0.58.0
 
 LABEL maintainer="fluxq"
 ARG USERNAME=vscode

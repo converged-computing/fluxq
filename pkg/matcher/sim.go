@@ -170,6 +170,12 @@ func satisfyResource(g *graph.JGF, r jobspec.Resource) bool {
 // capability-property fallback — constraints prune, and can't express structure
 // like lammps->kokkos). Every top-level resource in the section must satisfy.
 func (m *SimMatcher) subsystemSatisfies(cg graph.ClusterGraph, sub string, section []jobspec.Resource) bool {
+	return SubsystemSatisfies(cg, sub, section)
+}
+
+// SubsystemSatisfies is the subsystem gate on its own, for engines that match
+// containment their own way and have nothing to say about `requires`.
+func SubsystemSatisfies(cg graph.ClusterGraph, sub string, section []jobspec.Resource) bool {
 	g := cg.Subsystems[sub]
 	if g == nil {
 		return false
@@ -280,6 +286,18 @@ func (m *SimMatcher) Free(allocID string) error {
 	}
 	delete(m.live, allocID)
 	return nil
+}
+
+// Probe reports what is free for this job on one cluster right now.
+func (m *SimMatcher) Probe(js jobspec.Jobspec, clusterID string) (bool, int) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	cg, ok := m.clusters[clusterID]
+	if !ok {
+		return false, 0
+	}
+	free := len(m.fittingNodes(cg, js, true))
+	return free >= js.Nodes(), free
 }
 
 func (m *SimMatcher) mint() string {

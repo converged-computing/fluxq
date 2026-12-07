@@ -1,6 +1,7 @@
 # fluxq with the REAL Fluxion matcher.
 #
-# Same base as .devcontainer: flux-sched lives at /opt/flux-sched, which the
+# Same base as .devcontainer and CI (Dockerfile.base): a pinned flux-sched
+# release lives at /opt/flux-sched, which the
 # `fluxion` build tag links against via CGO. Without it the server logs
 # "matcher: DEV DOUBLE (not Fluxion)" and is not scheduling for real.
 #
@@ -9,7 +10,7 @@
 #
 # The default command uses the sqlite queue (durable, no database server). Pass
 # your own args to override, e.g. `--queue postgres --dsn ...`.
-FROM vanessa/fluxion-quantum:latest
+FROM ghcr.io/converged-computing/fluxq-base:flux-sched-0.58.0
 
 LABEL org.opencontainers.image.source=https://github.com/converged-computing/fluxq
 LABEL org.opencontainers.image.description="fluxq control plane (real Fluxion matcher)"

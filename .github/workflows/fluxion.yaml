@@ -10,7 +10,9 @@ permissions:
   contents: read
 
 env:
-  FLUX_IMAGE: vanessa/fluxion-quantum:latest
+  # Built from Dockerfile.base (`make base-image`). The tag names the pinned
+  # flux-sched release; it moves together with REAPI_BINDINGS in the Makefile.
+  FLUX_IMAGE: ghcr.io/converged-computing/fluxq-base:flux-sched-0.58.0
 
 jobs:
   fluxion:
@@ -38,6 +40,29 @@ jobs:
           docker run --rm -v "$PWD":/src -w /src "$FLUX_IMAGE" bash -lc '
             export PATH=$PATH:/usr/local/go/bin GOFLAGS=-buildvcs=false
             make fluxcore-test
+          '
+
+  agent:
+    name: site agent (real Flux)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker pull "$FLUX_IMAGE"
+      # Nothing stands in for Flux in these tests. Each one starts a real
+      # Flux instance (`flux start --test-size=N`) and checks what the agent
+      # did by asking it. On a machine with no flux they are skipped (the
+      # pure-Go workflow); here FLUXQ_REQUIRE_FLUX makes that a failure.
+      - name: make flux-test
+        run: |
+          docker run --rm -v "$PWD":/src -w /src "$FLUX_IMAGE" bash -lc '
+            export PATH=$PATH:/usr/local/go/bin GOFLAGS=-buildvcs=false
+            make flux-test
+          '
+      - name: make agent-e2e   # the real binary: hardened control plane (TLS) + site agent + a Flux instance as the site
+        run: |
+          docker run --rm -v "$PWD":/src -w /src "$FLUX_IMAGE" bash -lc '
+            export PATH=$PATH:/usr/local/go/bin GOFLAGS=-buildvcs=false
+            make agent-e2e
           '
 
   all:

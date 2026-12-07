@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"time"
 
 	_ "modernc.org/sqlite" // pure-Go SQLite driver (no cgo)
@@ -55,11 +56,12 @@ func NewSQLite(ctx context.Context, db *sql.DB) (*SQLite, error) {
 func (s *SQLite) DB() *sql.DB { return s.db }
 
 func (s *SQLite) upsert(j Job) error {
+	j.UpdatedAt = time.Now().UTC() // as the memory queue does; the column alone is not what readers get
 	b, err := json.Marshal(j)
 	if err != nil {
 		return err
 	}
-	now := time.Now().UTC().Format(time.RFC3339Nano)
+	now := j.UpdatedAt.Format(time.RFC3339Nano)
 	_, err = s.db.Exec(`
         INSERT INTO fluxq_jobs (id, state, submitted_at, updated_at, data)
         VALUES (?, ?, ?, ?, ?)
@@ -107,7 +109,12 @@ func (s *SQLite) query(where string, args ...any) []Job {
 
 func (s *SQLite) Provisional() []Job { return s.query(`WHERE state = ?`, string(Submitted)) }
 func (s *SQLite) Active() []Job {
-	return s.query(`WHERE state IN (?, ?, ?)`, string(Matched), string(Dispatching), string(Running))
+	states := InFlightStates()
+	args := make([]any, len(states))
+	for i, st := range states {
+		args[i] = st
+	}
+	return s.query(`WHERE state IN (?`+strings.Repeat(", ?", len(states)-1)+`)`, args...)
 }
 func (s *SQLite) All() []Job { return s.query(``) }
 

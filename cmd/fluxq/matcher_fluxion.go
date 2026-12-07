@@ -2,19 +2,9 @@
 
 package main
 
-import (
-	"log"
+import "github.com/converged-computing/fluxq/pkg/matcher"
 
-	"github.com/converged-computing/fluxq/pkg/graph"
-	"github.com/converged-computing/fluxq/pkg/matcher"
-)
+// defaultEngine (-tags fluxion) is REAL Fluxion (flux-sched reapi bindings).
+const defaultEngine = "fluxion"
 
-// newMatcher (-tags fluxion) returns the REAL Fluxion matcher (flux-sched reapi).
-func newMatcher(logger *log.Logger, f *graph.Fleet) matcher.Matcher {
-	m, err := matcher.NewFluxion(f)
-	if err != nil {
-		logger.Fatalf("init real Fluxion: %v", err)
-	}
-	logger.Println("matcher: REAL Fluxion (flux-sched reapi bindings)")
-	return m
-}
+func newFluxion() (matcher.Matcher, error) { return matcher.NewFluxion(nil) }

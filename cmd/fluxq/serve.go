@@ -2,18 +2,23 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"flag"
 	"fmt"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
+	"github.com/converged-computing/fluxq/pkg/agentlink"
 	"github.com/converged-computing/fluxq/pkg/api"
 	"github.com/converged-computing/fluxq/pkg/cluster"
 	"github.com/converged-computing/fluxq/pkg/graph"
+	"github.com/converged-computing/fluxq/pkg/identity"
 	"github.com/converged-computing/fluxq/pkg/manager"
 	"github.com/converged-computing/fluxq/pkg/policy"
 	"github.com/converged-computing/fluxq/pkg/queue"
@@ -21,15 +26,36 @@ import (
 	"github.com/converged-computing/fluxq/pkg/transform"
 )
 
-// runServe starts the fleet: manager loops + HTTP API. It comes up with zero
-// clusters unless --fleet preloads a JGF directory. It blocks until interrupted.
+// runServe starts the fleet and blocks until interrupted.
 func runServe(args []string) error {
+	stop := make(chan struct{})
+	sig := make(chan os.Signal, 1)
+	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
+	go func() { <-sig; close(stop) }()
+	return serve(args, stop)
+}
+
+// serve starts the fleet: manager loops + HTTP API. It comes up with zero
+// clusters unless --fleet preloads a JGF directory. It blocks until done is
+// closed.
+func serve(args []string, done <-chan struct{}) error {
 	fs := flag.NewFlagSet("serve", flag.ExitOnError)
 	queueKind := fs.String("queue", "memory", "queue backend: memory | sqlite | postgres")
 	dsn := fs.String("dsn", "", "DB DSN (sqlite file/':memory:' or postgres URL); default per backend / $DATABASE_URL")
 	addr := fs.String("addr", ":8080", "HTTP listen address")
 	fleetDir := fs.String("fleet", "", "optional JGF directory to preload clusters from")
 	transformKind := fs.String("transform", "stub", "artifact transform: stub (deterministic templates) | agent (Claude via $ANTHROPIC_API_KEY)")
+	ownerKey := fs.String("owner-key", "", "HARDENED MODE: the owner's public key (text or file). Every request must then be signed, jobspecs must be signed, and site agents can enroll")
+	tlsCert := fs.String("tls-cert", "", "TLS certificate file (PEM)")
+	tlsKey := fs.String("tls-key", "", "TLS private key file (PEM)")
+	tlsAuto := fs.String("tls-auto", "", "directory for a self-signed TLS pair, created on first start; agents pin its key")
+	publicURL := fs.String("public-url", "", "URL agents use to reach this server (goes into enrollment tokens)")
+	insecureHTTP := fs.Bool("insecure-http", false, "allow hardened mode over plain HTTP (localhost testing, or behind a TLS-terminating proxy you trust)")
+	heartbeat := fs.Duration("heartbeat", 15*time.Second, "interval site agents are told to pull at")
+	offlineAfter := fs.Duration("offline-after", 0, "a site agent silent this long is offline: its resources are not counted or offered until it pulls again (default 3 heartbeats)")
+	lostAfter := fs.Duration("lost-after", 0, "a site agent silent this long has lost its jobs: they are planned again, and cancelled at the site if it returns (default 8 heartbeats)")
+	matcherKind := fs.String("matcher", "", "engine that allocates on clusters we own: "+engineHelp+" (default: fluxion when compiled in, else sim)")
+	feasibilityKind := fs.String("feasibility", "", "engine that decides where a job could run, when it should differ from --matcher: matchbox[:quotient|twostage|exhaustive] | "+engineHelp)
 	dev := fs.Bool("dev", false, "dev/demo mode: dispatch every registered cluster through the emulator (no real backend, token, or cluster needed)")
 	_ = fs.Parse(args)
 
@@ -59,7 +85,9 @@ func runServe(args []string) error {
 
 	// Backend selection (see README): memory (default), sqlite, postgres.
 	var (
-		q         queue.Queue = queue.NewMemory()
+		q         queue.Queue     = queue.NewMemory()
+		linkStore agentlink.Store = agentlink.NewMemory()
+		durable   bool
 		makeRiver func(*manager.Manager) (manager.Dispatcher, func(context.Context) error, error)
 	)
 	switch *queueKind {
@@ -79,6 +107,10 @@ func runServe(args []string) error {
 			return fmt.Errorf("init sqlite queue: %w", err)
 		}
 		q = sq
+		if linkStore, err = agentlink.NewSQLite(ctx, db); err != nil {
+			return err
+		}
+		durable = true
 		makeRiver = func(m *manager.Manager) (manager.Dispatcher, func(context.Context) error, error) {
 			return manager.NewRiverEngineSQLite(ctx, m, db)
 		}
@@ -107,10 +139,14 @@ func runServe(args []string) error {
 		return fmt.Errorf("unknown --queue %q (want memory|sqlite|postgres)", *queueKind)
 	}
 
+	engine, err := buildMatcher(logger, *matcherKind, *feasibilityKind)
+	if err != nil {
+		return err
+	}
 	m := &manager.Manager{
 		Fleet:       graph.NewFleet(), // start EMPTY; clusters register at runtime
 		Queue:       q,
-		Matcher:     newMatcher(logger, graph.NewFleet()),
+		Matcher:     engine,
 		Policy:      policy.Backfill{Depth: 1},
 		Trans:       chooseTransform(*transformKind, logger),
 		Drivers:     drivers,
@@ -130,6 +166,57 @@ func runServe(args []string) error {
 		logger.Println("dispatch: river workers (retryable)")
 	}
 
+	// Hardened mode: an owner key turns on signed requests, signed jobspecs and
+	// site agents. Without it this is the open prototype server.
+	server := api.NewServer(m)
+	certFile, keyFile := *tlsCert, *tlsKey
+	if *tlsAuto != "" {
+		var err error
+		if certFile, keyFile, err = identity.EnsureSelfSigned(*tlsAuto, hostsOf(*publicURL)); err != nil {
+			return fmt.Errorf("--tls-auto: %w", err)
+		}
+	}
+	useTLS := certFile != "" && keyFile != ""
+	if *ownerKey != "" {
+		pub, err := identity.ParsePublicOrFile(*ownerKey)
+		if err != nil {
+			return fmt.Errorf("--owner-key: %w", err)
+		}
+		if !useTLS && !*insecureHTTP {
+			return fmt.Errorf("hardened mode needs TLS: pass --tls-cert/--tls-key or --tls-auto DIR (or --insecure-http for localhost testing)")
+		}
+		link := agentlink.New(linkStore, agentlink.Config{HeartbeatInterval: *heartbeat, StaleAfter: *offlineAfter, LostAfter: *lostAfter})
+		link.Logger = logger
+		agentlink.Wire(link, m)
+		if err := link.Restore(); err != nil {
+			return err
+		}
+		server.Auth = api.NewAuth(pub)
+		// Requests are signed for the host they were sent to, and this is
+		// the only host they are accepted for: a request signed for another
+		// control plane that trusts the same key cannot be replayed here.
+		if host := identity.PublicHost(*publicURL); host != "" {
+			server.Auth.Verifier.Hosts = []string{host}
+			logger.Printf("auth: requests must be signed for %s", host)
+		} else {
+			logger.Println("auth: WARNING — no --public-url, so this server does not know its own name: a request signed for another control plane that trusts the same key would be accepted here. Set --public-url")
+		}
+		server.Link = link
+		server.PublicURL = strings.TrimRight(*publicURL, "/")
+		if useTLS {
+			if server.TLSPin, err = identity.PinOfFile(certFile); err != nil {
+				return err
+			}
+			logger.Printf("tls: serving with key pin %s", server.TLSPin)
+		}
+		logger.Printf("auth: HARDENED — owner %s; requests and jobspecs must be signed; site agents may enroll", identity.KeyID(pub))
+		if !durable {
+			logger.Println("auth: WARNING — agent registry is in memory with this queue backend; agents must re-enroll after a restart (use --queue sqlite)")
+		}
+	} else {
+		logger.Println("auth: OPEN — no --owner-key; anyone who can reach this port can submit work. Do not expose it")
+	}
+
 	// Optional: preload clusters from a JGF directory.
 	if *fleetDir != "" {
 		f, err := graph.DirectoryLoader{}.LoadFleet(*fleetDir)
@@ -147,23 +234,47 @@ func runServe(args []string) error {
 	stop := make(chan struct{})
 	go m.Run(stop)
 
-	srv := &http.Server{Addr: *addr, Handler: api.NewServer(m).Routes()}
+	srv := newHTTPServer(*addr, server.Routes(), *heartbeat)
 	go func() {
-		logger.Printf("API listening on %s", *addr)
-		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		var err error
+		if useTLS {
+			logger.Printf("API listening on %s (https)", *addr)
+			err = srv.ListenAndServeTLS(certFile, keyFile)
+		} else {
+			logger.Printf("API listening on %s (http)", *addr)
+			err = srv.ListenAndServe()
+		}
+		if err != nil && err != http.ErrServerClosed {
 			logger.Fatalf("http: %v", err)
 		}
 	}()
 
-	sig := make(chan os.Signal, 1)
-	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
-	<-sig
+	<-done
 	logger.Println("shutting down")
 	close(stop)
 	ctxSh, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	_ = srv.Shutdown(ctxSh)
 	return nil
+}
+
+// newHTTPServer bounds what one connection can cost. A long poll is held open
+// for at most one heartbeat, so the write timeout has to outlast that; the
+// read timeout covers the slowest honest upload (a resource graph).
+func newHTTPServer(addr string, h http.Handler, heartbeat time.Duration) *http.Server {
+	if heartbeat <= 0 {
+		heartbeat = 15 * time.Second
+	}
+	return &http.Server{
+		Addr:              addr,
+		Handler:           h,
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       2 * time.Minute,
+		WriteTimeout:      heartbeat + 2*time.Minute,
+		IdleTimeout:       2 * time.Minute,
+		MaxHeaderBytes:    64 << 10,
+		TLSConfig:         &tls.Config{MinVersion: tls.VersionTLS12},
+	}
 }
 
 // chooseTransform selects the artifact transformer. "agent" uses Claude (token
@@ -181,4 +292,12 @@ func chooseTransform(kind string, logger *log.Logger) transform.Transformer {
 	}
 	logger.Println("transform: deterministic stub")
 	return transform.Stub{}
+}
+
+// hostsOf returns the host of a URL, for the self-signed certificate's names.
+func hostsOf(raw string) []string {
+	if u, err := url.Parse(raw); err == nil && u.Hostname() != "" {
+		return []string{u.Hostname()}
+	}
+	return nil
 }

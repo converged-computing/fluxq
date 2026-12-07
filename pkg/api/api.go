@@ -8,16 +8,20 @@ package api
 
 import (
 	"crypto/rand"
+	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"strings"
 	"sync"
 	"text/tabwriter"
 
+	"github.com/converged-computing/fluxq/pkg/agentlink"
 	"github.com/converged-computing/fluxq/pkg/graph"
+	"github.com/converged-computing/fluxq/pkg/identity"
 	"github.com/converged-computing/fluxq/pkg/jobspec"
 	"github.com/converged-computing/fluxq/pkg/manager"
 	"github.com/converged-computing/fluxq/pkg/matcher"
@@ -41,6 +45,16 @@ type Server struct {
 	M           *manager.Manager
 	JobAuth     JobAuthenticator
 	ClusterAuth ClusterAuthenticator
+
+	// Auth turns on hardened mode (see auth.go). Link hosts site agents and is
+	// only served when Auth is set: an open server must not hand out
+	// enrollment tokens.
+	Auth *Auth
+	Link *agentlink.Link
+	// PublicURL and TLSPin go into enrollment tokens: where agents should
+	// call, and which TLS key they must find there.
+	PublicURL string
+	TLSPin    string
 }
 
 // NewServer wires the default auth: allow-all jobs, secret-gated cluster edits.
@@ -56,24 +70,47 @@ func (s *Server) Routes() *http.ServeMux {
 		s.ClusterAuth = newSecretStore()
 	}
 	mux := http.NewServeMux()
+	// Remove anything a client sent in the header we use to pass the verified
+	// principal inward, before any handler can read it.
+	handle := func(pattern string, h http.HandlerFunc) {
+		mux.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) {
+			r.Header.Del(principalHeader)
+			h(w, r)
+		})
+	}
+	o := s.owner
+	handle("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("ok\n")) })
 	// clusters
-	mux.HandleFunc("POST /v1/clusters/register", s.registerCluster)
-	mux.HandleFunc("POST /v1/clusters/{name}/unregister", s.unregisterCluster)
-	mux.HandleFunc("GET /v1/clusters", s.clusters)
-	mux.HandleFunc("GET /v1/managers", s.managers)
-	mux.HandleFunc("GET /v1/clusters/{name}", s.cluster)
+	handle("POST /v1/clusters/register", o(s.registerCluster))
+	handle("POST /v1/clusters/{name}/unregister", o(s.unregisterCluster))
+	handle("GET /v1/clusters", o(s.clusters))
+	handle("GET /v1/managers", o(s.managers))
+	handle("GET /v1/clusters/{name}", o(s.cluster))
 	// subsystems (POST/DELETE on the typed subresource = add/remove)
-	mux.HandleFunc("GET /v1/vocabulary", s.vocabulary)
-	mux.HandleFunc("POST /v1/clusters/{name}/subsystems/{sub}", s.registerSubsystem)
-	mux.HandleFunc("DELETE /v1/clusters/{name}/subsystems/{sub}", s.unregisterSubsystem)
+	handle("GET /v1/vocabulary", o(s.vocabulary))
+	handle("POST /v1/clusters/{name}/subsystems/{sub}", o(s.registerSubsystem))
+	handle("DELETE /v1/clusters/{name}/subsystems/{sub}", o(s.unregisterSubsystem))
 	// jobs
-	mux.HandleFunc("POST /v1/jobs/submit", s.submit)
-	mux.HandleFunc("POST /v1/jobs/satisfy", s.satisfy)
-	mux.HandleFunc("GET /v1/jobs", s.jobs)
-	mux.HandleFunc("GET /v1/jobs/{id}", s.job)
-	mux.HandleFunc("GET /v1/jobs/{id}/log", s.log)
-	mux.HandleFunc("POST /v1/jobs/{id}/cancel", s.cancelJob)
-	mux.HandleFunc("POST /v1/jobs/cancel", s.cancelAll)
+	if s.Auth != nil {
+		handle("POST /v1/jobs/submit", o(s.submitSigned))
+	} else {
+		handle("POST /v1/jobs/submit", s.submit)
+	}
+	handle("POST /v1/jobs/satisfy", o(s.satisfy))
+	handle("GET /v1/jobs", o(s.jobs))
+	handle("GET /v1/jobs/{id}", o(s.job))
+	handle("GET /v1/jobs/{id}/log", o(s.log))
+	handle("POST /v1/jobs/{id}/cancel", o(s.cancelJob))
+	handle("POST /v1/jobs/cancel", o(s.cancelAll))
+	// site agents: only with hardened auth
+	if s.Auth != nil && s.Link != nil {
+		handle("POST /v1/agents/enroll", o(s.enroll))
+		handle("GET /v1/agents", o(s.agents))
+		handle("POST /v1/agents/{id}/revoke", o(s.revokeAgent))
+		handle("GET /v1/audit", o(s.audit))
+		handle("POST /v1/agents/register", s.registerAgent) // enrollment token + proof of the new key
+		handle("POST /v1/agents/{id}/sync", s.syncAgent)    // the agent's own key
+	}
 	return mux
 }
 
@@ -109,6 +146,16 @@ func (s *Server) registerCluster(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.Name == "" {
 		http.Error(w, "cluster name is required", http.StatusBadRequest)
+		return
+	}
+	// A name is an identity. Registering over one would hand its work, and a
+	// fresh secret for it, to whoever asked last.
+	if _, taken := s.M.Fleet.Get(req.Name); taken {
+		http.Error(w, fmt.Sprintf("cluster %q is already registered; unregister it first", req.Name), http.StatusConflict)
+		return
+	}
+	if _, reserved := req.Config[agentlink.ConfigKey]; reserved {
+		http.Error(w, "the \"agent\" config key is set by agent enrollment, not by registration", http.StatusBadRequest)
 		return
 	}
 	// handle is the driver's native connection target. It defaults to the
@@ -283,7 +330,7 @@ func (s *Server) unregisterSubsystem(w http.ResponseWriter, r *http.Request) {
 // ---- jobs ----
 
 func (s *Server) submit(w http.ResponseWriter, r *http.Request) {
-	js, err := decodeJob(r)
+	js, err := decodeJob(w, r)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
@@ -301,7 +348,7 @@ func (s *Server) submit(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) satisfy(w http.ResponseWriter, r *http.Request) {
-	js, err := decodeJob(r)
+	js, err := decodeJob(w, r)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
@@ -318,6 +365,12 @@ func (s *Server) satisfy(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, SatisfyReceipt{Candidates: ranked, Trace: tr})
 		return
 	}
+	// ?dispatchable=1 keeps only clusters the job could be sent to right now,
+	// which is what a client needs to choose the site it signs a job for.
+	if r.URL.Query().Get("dispatchable") != "" {
+		writeJSON(w, s.M.SatisfyDispatchable(js))
+		return
+	}
 	writeJSON(w, s.M.Satisfy(js))
 }
 
@@ -327,10 +380,32 @@ type SatisfyReceipt struct {
 	Trace      score.Trace         `json:"trace"`
 }
 
-func decodeJob(r *http.Request) (jobspec.Jobspec, error) {
+// decodeJob reads a jobspec from a request body. A client that has a user key
+// signs what it submits, whichever kind of server it is talking to. An open
+// server checks no signatures, but it has to run the job that was signed: the
+// envelope has none of a jobspec's fields, and decoding it as one would queue
+// an empty job without a word.
+func decodeJob(w http.ResponseWriter, r *http.Request) (jobspec.Jobspec, error) {
 	var js jobspec.Jobspec
-	err := json.NewDecoder(r.Body).Decode(&js)
-	return js, err
+	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBody))
+	if err != nil {
+		return js, errors.New("request body too large or unreadable")
+	}
+	var signed identity.SignedJobspec
+	if json.Unmarshal(raw, &signed) == nil && len(signed.Payload) > 0 {
+		var st identity.Statement
+		if err := json.Unmarshal(signed.Payload, &st); err != nil || len(st.Jobspec) == 0 {
+			return js, errors.New("signed jobspec is malformed")
+		}
+		raw = st.Jobspec
+	}
+	if err := json.Unmarshal(raw, &js); err != nil {
+		return js, err
+	}
+	if len(js.Resources) == 0 && len(js.Tasks) == 0 {
+		return js, errors.New("not a jobspec: no resources and no tasks")
+	}
+	return js, nil
 }
 
 func (s *Server) job(w http.ResponseWriter, r *http.Request) {
@@ -394,7 +469,7 @@ func (s *secretStore) AuthenticateClusterEdit(r *http.Request, cluster string) e
 	if !ok {
 		return fmt.Errorf("unknown cluster %q", cluster)
 	}
-	if bearer(r) != want {
+	if subtle.ConstantTimeCompare([]byte(bearer(r)), []byte(want)) != 1 {
 		return fmt.Errorf("invalid or missing cluster secret")
 	}
 	return nil

@@ -11,11 +11,13 @@ import (
 	"fmt"
 	"log"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/converged-computing/fluxq/pkg/cluster"
 	"github.com/converged-computing/fluxq/pkg/graph"
+	"github.com/converged-computing/fluxq/pkg/identity"
 	"github.com/converged-computing/fluxq/pkg/jobspec"
 	"github.com/converged-computing/fluxq/pkg/matcher"
 	"github.com/converged-computing/fluxq/pkg/policy"
@@ -38,6 +40,18 @@ type Manager struct {
 	// dispatch Config (backend metadata); otherwise Drivers (emulated) is used.
 	// When nil, every cluster uses Drivers — keeping offline/tests unchanged.
 	RealDrivers *cluster.Registry
+	// AgentDriver (optional) serves every cluster that carries an "agent"
+	// config key: one reached through a site agent that pulls work, whatever the
+	// site's own scheduler is.
+	AgentDriver cluster.Driver
+	// Placeable (optional) is asked before work is placed on a cluster. It is
+	// how a cluster whose agent has gone quiet stops receiving new work while
+	// staying visible to /satisfy.
+	Placeable func(clusterID string) (ok bool, why string)
+	// CanRun, when set, is asked whether this particular job may be put on a
+	// cluster that is otherwise placeable. An allocation that ends before the
+	// job would is the case it exists for.
+	CanRun func(cluster string, js jobspec.Jobspec) (bool, string)
 
 	Tick   time.Duration
 	Logger *log.Logger
@@ -65,19 +79,74 @@ type Manager struct {
 	// next stage. nil on the inline/memory path.
 	riverInsert riverInserter
 
-	mu  sync.Mutex
-	seq int
+	mu         sync.Mutex
+	seq        int
+	statements map[string]string // signed statement id -> job id (built on first use)
 }
 
 // Submit places an agnostic jobspec into the provisional queue and returns its
 // job id (the receipt). This is the entry point for both the HTTP API and the
 // eventual "text prompt -> jobspec" front end.
 func (m *Manager) Submit(js jobspec.Jobspec) (string, error) {
+	return m.submit(js, nil)
+}
+
+// ErrDuplicate is a signed statement that was already submitted.
+var ErrDuplicate = errors.New("this signed jobspec was already submitted")
+
+// SubmitSigned queues work the user signed. The caller has verified the
+// signature; statementID is the id inside it. A statement is accepted once:
+// submitting the same signature again would otherwise be a way to run a job
+// twice without the user signing twice.
+//
+// sites is the statement's own list of clusters allowed to run it (empty: any).
+// Placement keeps to it; a site would refuse an offer that did not.
+func (m *Manager) SubmitSigned(signed *identity.SignedJobspec, statementID string, sites []string, js jobspec.Jobspec) (string, error) {
+	m.mu.Lock()
+	if m.statements == nil {
+		m.statements = map[string]string{}
+		for _, j := range m.Queue.All() {
+			if j.StatementID != "" {
+				m.statements[j.StatementID] = j.ID
+			}
+		}
+	}
+	if prior, dup := m.statements[statementID]; dup {
+		m.mu.Unlock()
+		return prior, ErrDuplicate
+	}
+	m.statements[statementID] = "" // claimed; filled below
+	m.mu.Unlock()
+	id, err := m.submit(js, func(j *queue.Job) {
+		j.Signed, j.StatementID, j.Sites = signed, statementID, sites
+	})
+	m.mu.Lock()
+	if err != nil {
+		delete(m.statements, statementID)
+	} else {
+		m.statements[statementID] = id
+	}
+	m.mu.Unlock()
+	return id, err
+}
+
+func (m *Manager) submit(js jobspec.Jobspec, with func(*queue.Job)) (string, error) {
 	m.mu.Lock()
 	m.seq++
+	// The counter starts at zero in every process, but a durable queue does
+	// not: skip ids it already holds rather than overwrite an old job.
+	for {
+		if _, taken := m.Queue.Get(jobID(m.seq)); !taken {
+			break
+		}
+		m.seq++
+	}
 	id := jobID(m.seq)
 	m.mu.Unlock()
 	j := queue.Job{ID: id, Spec: js, State: queue.Submitted, SubmittedAt: time.Now()}
+	if with != nil {
+		with(&j)
+	}
 	if err := m.Queue.Enqueue(j); err != nil {
 		return "", err
 	}
@@ -127,7 +196,7 @@ var ErrNotImplemented = errors.New("not implemented")
 func (m *Manager) RegisterCluster(cg graph.ClusterGraph) error {
 	// Asking for a real backend we don't have a driver for is an explicit error,
 	// not a silent fall-back to the emulator. emulate=true opts into simulation.
-	if !cg.Emulated() && m.RealDrivers != nil {
+	if !cg.Emulated() && !m.viaAgent(cg) && m.RealDrivers != nil {
 		if _, err := m.RealDrivers.For(cg.Manager); err != nil {
 			return fmt.Errorf("%w: no real driver for manager %q yet — register with --config emulate=true to simulate it", ErrNotImplemented, cg.Manager)
 		}
@@ -221,9 +290,41 @@ func (m *Manager) scheduleOnce() {
 		if !ok || j.State != queue.Submitted {
 			continue
 		}
-		cands := m.Matcher.Evaluate(j.Spec)
+		cands := m.evaluate(j.Spec)
+		if len(j.Sites) > 0 {
+			// The user signed this job for these clusters only. Nothing else
+			// is considered, so it cannot end up running in two places.
+			cands = m.onlySites(cands, j.Sites)
+		}
 		feasible := feasibleOnly(cands)
 		if len(feasible) == 0 {
+			// A cluster whose agent has not reported its resources yet (it
+			// just enrolled, or we just restarted) is unknown, not unable.
+			// Nothing is impossible until every cluster has said what it has.
+			unknown := m.awaitingResources()
+			if len(j.Sites) > 0 {
+				// Only the sites it was signed for matter, and one that has
+				// not registered yet is waited for like one that has not
+				// reported yet.
+				waitFor := unknown[:0:0]
+				for _, site := range j.Sites {
+					if _, registered := m.Fleet.Get(site); !registered || contains(unknown, site) {
+						waitFor = append(waitFor, site)
+					}
+				}
+				unknown = waitFor
+			}
+			if len(unknown) > 0 {
+				m.setNote(j, "waiting: no resource report yet from "+strings.Join(unknown, ", "))
+				if block {
+					break
+				}
+				continue
+			}
+			if len(j.Sites) > 0 {
+				m.failByID(j.ID, fmt.Sprintf("impossible: signed for %s only, which cannot satisfy this job (submit without --site to let it run elsewhere)", strings.Join(j.Sites, ", ")))
+				continue
+			}
 			m.failInfeasible(j) // impossible on this (non-empty) fleet
 			continue
 		}
@@ -258,9 +359,25 @@ func (m *Manager) scheduleOnce() {
 		// Emulated clusters are satisfy-only: they appear in /satisfy and in
 		// scoring, but are never dispatch targets — emulating a real submit is
 		// meaningless. Place only on clusters that can actually dispatch.
-		ranked := m.dispatchable(scored)
+		ranked := m.dispatchable(scored, j.Spec)
+		// A cluster that already turned this job down is not asked again.
+		// When that leaves nobody, the job has been refused everywhere it
+		// could run, which is a different answer from "waiting".
+		if len(ranked) > 0 && len(j.Declined) > 0 {
+			open := ranked[:0:0]
+			for _, c := range ranked {
+				if !contains(j.Declined, c.Cluster) {
+					open = append(open, c)
+				}
+			}
+			if len(open) == 0 {
+				m.failByID(j.ID, "declined by every cluster that could run it; last: "+strings.TrimPrefix(j.Note, reschedulingNote))
+				continue
+			}
+			ranked = open
+		}
 		if len(ranked) == 0 {
-			m.setNote(j, fmt.Sprintf("waiting: feasible only on %d emulated (satisfy-only) cluster(s) — register a real dispatch target", len(feasible)))
+			m.setNote(j, m.whyNotDispatchable(scored, j.Spec))
 			if block {
 				break
 			}
@@ -304,10 +421,39 @@ func (m *Manager) scheduleOnce() {
 // dispatchable filters candidates to clusters that can really dispatch —
 // dropping explicitly-emulated (satisfy-only) clusters. Emulated clusters still
 // participate in /satisfy and scoring; they just aren't placement targets.
-func (m *Manager) dispatchable(cands []matcher.Candidate) []matcher.Candidate {
+func (m *Manager) dispatchable(cands []matcher.Candidate, js jobspec.Jobspec) []matcher.Candidate {
 	out := cands[:0:0]
 	for _, c := range cands {
-		if cg, ok := m.Fleet.Get(c.Cluster); ok && !cg.Emulated() {
+		cg, ok := m.Fleet.Get(c.Cluster)
+		if !ok || cg.Emulated() {
+			continue
+		}
+		if m.Placeable != nil {
+			if ok, _ := m.Placeable(c.Cluster); !ok {
+				continue
+			}
+		}
+		if m.CanRun != nil {
+			if ok, _ := m.CanRun(c.Cluster, js); !ok {
+				continue
+			}
+		}
+		out = append(out, c)
+	}
+	return out
+}
+
+// onlySites keeps the clusters a job was signed for. An allocation held at a
+// site belongs to that site (its "site" config names it): the same agent runs
+// the job either way, so signing for the site covers it.
+func (m *Manager) onlySites(cands []matcher.Candidate, sites []string) []matcher.Candidate {
+	out := cands[:0:0]
+	for _, c := range cands {
+		ok := contains(sites, c.Cluster)
+		if cg, found := m.Fleet.Get(c.Cluster); !ok && found && cg.Cfg("site") != "" {
+			ok = contains(sites, cg.Cfg("site"))
+		}
+		if ok {
 			out = append(out, c)
 		}
 	}
@@ -334,8 +480,25 @@ func (m *Manager) scorer() score.Scorer {
 // Satisfy evaluates the fleet for a job and returns the ranked feasible
 // candidates WITHOUT allocating anything (the /assess dry-run).
 func (m *Manager) Satisfy(js jobspec.Jobspec) []matcher.Candidate {
-	ranked, _ := score.RankWithTrace(m.scorer(), js, m.Matcher.Evaluate(js))
+	ranked, _ := score.RankWithTrace(m.scorer(), js, m.evaluate(js))
 	return ranked
+}
+
+// evaluate is the matcher's view of the fleet, corrected by what we have
+// heard lately. The matcher works from the last resource report; a cluster
+// that has stopped reporting is assumed to have nothing to give until it
+// reports again, so its free capacity is not counted and it ranks last.
+func (m *Manager) evaluate(js jobspec.Jobspec) []matcher.Candidate {
+	cands := m.Matcher.Evaluate(js)
+	if m.Placeable == nil {
+		return cands
+	}
+	for i := range cands {
+		if ok, why := m.Placeable(cands[i].Cluster); !ok {
+			cands[i].Offline, cands[i].FreeNow, cands[i].FreeNodes = why, false, 0
+		}
+	}
+	return cands
 }
 
 // SatisfyWithTrace is Satisfy plus a record of how the decision was reached:
@@ -344,8 +507,14 @@ func (m *Manager) Satisfy(js jobspec.Jobspec) []matcher.Candidate {
 //
 // Ranked candidates alone say where a job would go. Answering why needs the
 // clusters that lost and the reason each lost, which is the half Rank discards.
+// SatisfyDispatchable is Satisfy limited to clusters a job could really be
+// sent to now: not emulated, and (for a site agent) enrolled and reporting.
+func (m *Manager) SatisfyDispatchable(js jobspec.Jobspec) []matcher.Candidate {
+	return m.dispatchable(m.Satisfy(js), js)
+}
+
 func (m *Manager) SatisfyWithTrace(js jobspec.Jobspec) ([]matcher.Candidate, score.Trace) {
-	return score.RankWithTrace(m.scorer(), js, m.Matcher.Evaluate(js))
+	return score.RankWithTrace(m.scorer(), js, m.evaluate(js))
 }
 
 func (m *Manager) anyFeasible(js jobspec.Jobspec) bool {
@@ -472,32 +641,47 @@ func (m *Manager) dispatchNow(id string) {
 	j.State = queue.Dispatching
 	_ = m.Queue.Update(j)
 
-	content, err := m.Trans.Transform(j.Spec.WithJobID(j.ID), c)
-	if err != nil {
-		m.failJob(j, "transform: "+err.Error())
-		return
-	}
 	drv, err := m.driverFor(c)
 	if err != nil {
 		m.failJob(j, err.Error())
 		return
 	}
-	handle, err := drv.Submit(c, contentToDriver(content))
-	if err != nil {
-		m.failJob(j, "submit: "+err.Error())
-		return
+	var res attemptResult
+	if js, ok := drv.(cluster.JobSubmitter); ok {
+		// The driver takes the job itself: nothing to transform here.
+		handle, st, err := js.SubmitJob(c, j)
+		if err != nil {
+			m.failJob(j, "offer: "+err.Error())
+			return
+		}
+		res = attemptResult{handle: handle, state: st, note: "offered to " + c.ID}
+	} else {
+		content, err := m.Trans.Transform(j.Spec.WithJobID(j.ID), c)
+		if err != nil {
+			m.failJob(j, "transform: "+err.Error())
+			return
+		}
+		handle, err := drv.Submit(c, contentToDriver(content))
+		if err != nil {
+			m.failJob(j, "submit: "+err.Error())
+			return
+		}
+		res = attemptResult{handle: handle, note: "dispatched"}
 	}
-	j.RemoteHandle = handle
-	j.State = queue.Running
-	j.Note = "dispatched"
+	j.RemoteHandle = res.handle
+	j.State = res.stateOr(queue.Running)
+	j.Note = res.note
 	_ = m.Queue.Update(j)
-	m.logf("dispatch %s -> %s:%s as %s", j.ID, c.Manager, c.ID, handle)
+	m.logf("dispatch %s -> %s:%s as %s (%s)", j.ID, c.Manager, c.ID, res.handle, j.State)
 }
 
 // driverFor selects the dispatch driver for a cluster. Clusters that provide
 // backend dispatch Config (a flux URI, a kubeconfig, …) go to the real driver
 // for their manager; clusters without it (the offline default) are emulated.
 func (m *Manager) driverFor(c graph.ClusterGraph) (cluster.Driver, error) {
+	if m.viaAgent(c) {
+		return m.AgentDriver, nil
+	}
 	if c.Emulated() {
 		return m.Drivers.For(c.Manager) // explicit simulation of this manager's dialect
 	}
@@ -515,6 +699,9 @@ func (m *Manager) driverFor(c graph.ClusterGraph) (cluster.Driver, error) {
 // simulation), "real" (a real backend driver exists), or "not-implemented"
 // (asked for a real backend with no driver yet).
 func (m *Manager) DispatchMode(c graph.ClusterGraph) string {
+	if m.viaAgent(c) {
+		return "agent"
+	}
 	if c.Emulated() {
 		return "emulated"
 	}
@@ -533,7 +720,7 @@ func (m *Manager) monitorOnce() {
 		if j.RemoteHandle == "" {
 			continue // matched but not yet dispatched
 		}
-		c, ok := m.Fleet.Get(j.ClusterID)
+		c, ok := m.clusterOf(j)
 		if !ok {
 			continue
 		}
@@ -546,6 +733,10 @@ func (m *Manager) monitorOnce() {
 			// Log it: a driver that persistently cannot answer pins capacity,
 			// and silence makes that invisible.
 			m.logf("status %s: %v", j.ID, err)
+			continue
+		}
+		if st == queue.Rejected || st == queue.Lost {
+			m.reschedule(j.ID, note) // this attempt is over; plan another
 			continue
 		}
 		if st != j.State || note != j.Note {
@@ -642,8 +833,77 @@ func (m *Manager) Cancel(jobID string) error {
 	if cancelErr != nil {
 		note = fmt.Sprintf("cancelled (remote: %v)", cancelErr)
 	}
-	m.failByID(jobID, note)
+	m.finishByID(jobID, queue.Cancelled, note)
 	return nil
+}
+
+// awaitingResources lists agent clusters that have no containment graph yet.
+func (m *Manager) awaitingResources() []string {
+	var out []string
+	for _, cg := range m.Fleet.Clusters() {
+		if m.viaAgent(cg) && cg.Containment() == nil {
+			out = append(out, cg.ID)
+		}
+	}
+	return out
+}
+
+// whyNotDispatchable explains a job that is feasible somewhere but has nowhere
+// to go right now.
+func (m *Manager) whyNotDispatchable(feasible []matcher.Candidate, js jobspec.Jobspec) string {
+	emulated := 0
+	var quiet []string
+	for _, c := range feasible {
+		cg, ok := m.Fleet.Get(c.Cluster)
+		switch {
+		case ok && cg.Emulated():
+			emulated++
+		default:
+			why := ""
+			if m.Placeable != nil {
+				_, why = m.Placeable(c.Cluster)
+			}
+			if why == "" && m.CanRun != nil {
+				_, why = m.CanRun(c.Cluster, js)
+			}
+			if why != "" {
+				quiet = append(quiet, c.Cluster+" ("+why+")")
+			}
+		}
+	}
+	if len(quiet) == 0 {
+		return fmt.Sprintf("waiting: feasible only on %d emulated (satisfy-only) cluster(s) — register a real dispatch target", emulated)
+	}
+	return "waiting: " + strings.Join(quiet, "; ")
+}
+
+// clusterOf is the cluster a job was placed on. A cluster reached through an
+// agent can leave the fleet while its work is still open (an allocation ends,
+// an agent is revoked). The agent link still knows how that work ended, so a
+// stand-in that routes to it is returned; otherwise the job would never be
+// looked at again.
+func (m *Manager) clusterOf(j queue.Job) (graph.ClusterGraph, bool) {
+	if c, ok := m.Fleet.Get(j.ClusterID); ok {
+		return c, true
+	}
+	if m.AgentDriver != nil && j.Signed != nil && strings.Contains(j.RemoteHandle, "#") {
+		return graph.ClusterGraph{ID: j.ClusterID, Config: map[string]string{"agent": "gone"}}, true
+	}
+	return graph.ClusterGraph{}, false
+}
+
+// viaAgent reports a cluster reached through a site agent.
+func (m *Manager) viaAgent(c graph.ClusterGraph) bool {
+	return m.AgentDriver != nil && c.Cfg("agent") != ""
+}
+
+func contains(xs []string, x string) bool {
+	for _, v := range xs {
+		if v == x {
+			return true
+		}
+	}
+	return false
 }
 
 // Cancel stops a job at its cluster and releases what it held.

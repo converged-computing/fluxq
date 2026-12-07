@@ -17,6 +17,7 @@ package manager
 // bounded by Job.Reschedules.
 
 import (
+	"strings"
 	"time"
 
 	"github.com/converged-computing/fluxq/pkg/cluster"
@@ -40,7 +41,20 @@ type attemptResult struct {
 	handle   string
 	note     string
 	artifact string // the native artifact that was generated/attempted (carried for repair + audit)
+	// state is what a successful submit leaves the job in. Empty means
+	// Running; a driver that only OFFERS the work says so here.
+	state queue.State
 }
+
+func (r attemptResult) stateOr(def queue.State) queue.State {
+	if r.state != "" {
+		return r.state
+	}
+	return def
+}
+
+// reschedulingNote prefixes the note of a job handed back to scheduling.
+const reschedulingNote = "rescheduling: "
 
 const (
 	maxReschedules  = 3
@@ -63,6 +77,17 @@ func (m *Manager) runAttempt(j queue.Job) attemptResult {
 	c, ok := m.Fleet.Get(j.ClusterID)
 	if !ok {
 		return attemptResult{outcome: outcomeHardFail, note: "assigned cluster not found"}
+	}
+	// A driver that takes the job itself has no artifact to transform or
+	// validate here: the site renders its own from what the user signed.
+	if drv, err := m.driverFor(c); err == nil {
+		if js, ok := drv.(cluster.JobSubmitter); ok {
+			handle, st, err := js.SubmitJob(c, j)
+			if err != nil {
+				return attemptResult{outcome: outcomeHardFail, note: "offer: " + err.Error()}
+			}
+			return attemptResult{outcome: outcomeSuccess, handle: handle, state: st, note: "offered to " + c.ID}
+		}
 	}
 	content, err := m.Trans.Transform(j.Spec.WithJobID(j.ID), c)
 	if err != nil {
@@ -144,16 +169,19 @@ func (m *Manager) freeLocked(j *queue.Job) {
 
 // failByID frees + marks Failed under the lock. The user sees a terminal,
 // unsatisfied job with the reason; resubmitting is on them.
-func (m *Manager) failByID(id, note string) {
+func (m *Manager) failByID(id, note string) { m.finishByID(id, queue.Failed, note) }
+
+// finishByID frees + moves a job to a terminal state under the lock.
+func (m *Manager) finishByID(id string, st queue.State, note string) {
 	m.mu.Lock()
 	if j, ok := m.Queue.Get(id); ok {
 		m.freeLocked(&j)
-		j.State = queue.Failed
+		j.State = st
 		j.Note = note
 		_ = m.Queue.Update(j)
 	}
 	m.mu.Unlock()
-	m.logf("fail %s: %s", id, note)
+	m.logf("%s %s: %s", strings.ToLower(string(st)), id, note)
 }
 
 // --- stage handlers (return the next queue name; "" = none) ---
@@ -177,14 +205,14 @@ func (m *Manager) handleDispatch(id string) (next string, retry bool) {
 	case outcomeSuccess:
 		m.mu.Lock()
 		if j, ok := m.Queue.Get(id); ok {
-			j.State = queue.Running
+			j.State = res.stateOr(queue.Running)
 			j.RemoteHandle = res.handle
 			j.Note = res.note
 			j.Artifact = res.artifact
 			_ = m.Queue.Update(j)
 		}
 		m.mu.Unlock()
-		m.logf("dispatch %s -> running as %s", id, res.handle)
+		m.logf("dispatch %s -> %s as %s", id, strings.ToLower(string(res.stateOr(queue.Running))), res.handle)
 		return "monitor", false
 
 	case outcomeRepairable:
@@ -272,13 +300,19 @@ func (m *Manager) handleMonitor(id string) (done bool, snooze time.Duration) {
 		m.mu.Unlock()
 		return false, monitorInterval
 	}
-	c, _ := m.Fleet.Get(j.ClusterID)
+	c, _ := m.clusterOf(j)
 	handle := j.RemoteHandle
 	m.mu.Unlock()
 
 	st, note, err := m.status(c, handle) // UNLOCKED
 	if err != nil {
 		return false, monitorInterval // transient; keep polling
+	}
+	if st == queue.Rejected || st == queue.Lost {
+		// The attempt is over without the job being over. Back to scheduling;
+		// the next dispatch starts its own monitor.
+		m.reschedule(id, note)
+		return true, 0
 	}
 
 	m.mu.Lock()
@@ -307,7 +341,7 @@ func (m *Manager) reschedule(id, why string) {
 		m.mu.Unlock()
 		return
 	}
-	c, _ := m.Fleet.Get(j.ClusterID)
+	c, _ := m.clusterOf(j)
 	handle := j.RemoteHandle
 	m.mu.Unlock()
 
@@ -325,15 +359,18 @@ func (m *Manager) reschedule(id, why string) {
 	j.RemoteHandle = ""
 	if j.Reschedules+1 > maxReschedules {
 		j.State = queue.Failed
-		j.Note = "wrong-target; reschedule limit reached: " + why
+		j.Note = "reschedule limit reached: " + why
 		_ = m.Queue.Update(j)
 		m.logf("fail %s: reschedule limit reached", id)
 		return
 	}
 	j.Reschedules++
+	if j.ClusterID != "" && !contains(j.Declined, j.ClusterID) {
+		j.Declined = append(j.Declined, j.ClusterID)
+	}
 	j.ClusterID = ""
 	j.State = queue.Submitted
-	j.Note = "rescheduling (" + why + ")"
+	j.Note = reschedulingNote + why
 	_ = m.Queue.Update(j)
 	m.logf("reschedule %s (attempt %d): %s", id, j.Reschedules, why)
 }

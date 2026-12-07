@@ -26,6 +26,15 @@ func TestMain(m *testing.M) {
 
 func fluxionMk(f *graph.Fleet) (matcher.Matcher, error) { return matcher.NewFluxion(f) }
 
+// Real Fluxion joins every cross-engine test (engines_test.go), alone and as
+// the placement engine under matchbox. Its JGF reader refuses fluxq's
+// subsystem vertex types in a containment graph, so the subsystem gates are
+// covered by TestFluxionSubsystemIsolation below instead.
+func init() {
+	engines["fluxion"] = engineCase{fluxionMk, false}
+	engines["matchbox+fluxion"] = engineCase{composeMk("quotient", fluxionMk), false}
+}
+
 func TestFluxionConformance(t *testing.T) { runConformance(t, fluxionMk) }
 
 func BenchmarkFluxionEvaluate(b *testing.B) { benchEvaluate(b, fluxionMk) }

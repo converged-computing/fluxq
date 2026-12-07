@@ -329,10 +329,42 @@ func (m *FluxionMatcher) Evaluate(js jobspec.Jobspec) []Candidate {
 		}
 
 		c.Feasible = contOK && subsOK
-		c.FreeNow = c.Feasible // optimistic; Allocate is the authority on capacity
+		// A cluster allocated from here is asked; one that is not always has
+		// room as far as we can know.
+		c.FreeNow = c.Feasible
+		if c.Feasible && !cc.contDescriptive {
+			c.FreeNow = cc.fits(spec)
+		}
+		if c.FreeNow {
+			c.FreeNodes = js.Nodes() // at least; Fluxion is not asked to count
+		}
 		out = append(out, c)
 	}
 	return out
+}
+
+// fits reports whether the request can be allocated now, by allocating it and
+// giving it straight back. Satisfy cannot answer this: it ignores what is
+// allocated.
+func (cc *clusterCtx) fits(spec string) bool {
+	resp, err := cc.cont.call(wreq{Op: "allocate", Spec: spec})
+	if err != nil || resp.Err != "" || resp.Allocated == "" {
+		return false
+	}
+	_, _ = cc.cont.call(wreq{Op: "cancel", Jobid: resp.Jobid})
+	return true
+}
+
+// Probe reports whether the job fits on a cluster right now.
+func (m *FluxionMatcher) Probe(js jobspec.Jobspec, clusterID string) (bool, int) {
+	spec, err := js.ToFluxSpec()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	cc, ok := m.clusters[clusterID]
+	if err != nil || !ok || cc.cont == nil || !cc.fits(spec) {
+		return false, 0
+	}
+	return true, js.Nodes()
 }
 
 func (m *FluxionMatcher) Allocate(js jobspec.Jobspec, clusterID string) (Allocation, bool, error) {
