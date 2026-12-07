@@ -21,9 +21,23 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: docker pull "$FLUX_IMAGE"
+      # Every step below runs in a fresh container. The modules are fetched
+      # once, into a directory the later steps share, and the fetch is retried:
+      # the module proxy drops a download now and then.
+      - name: download Go modules
+        run: |
+          docker run --rm -v "$PWD":/src -v "$HOME/gomod":/root/go/pkg/mod -w /src "$FLUX_IMAGE" bash -lc '
+            export PATH=$PATH:/usr/local/go/bin GOFLAGS=-buildvcs=false
+            for attempt in 1 2 3 4 5; do
+              go mod download && exit 0
+              echo "go mod download failed (attempt $attempt); retrying"
+              sleep $((attempt * 5))
+            done
+            exit 1
+          '
       - name: make fluxion-test
         run: |
-          docker run --rm -v "$PWD":/src -w /src "$FLUX_IMAGE" bash -lc '
+          docker run --rm -v "$PWD":/src -v "$HOME/gomod":/root/go/pkg/mod -w /src "$FLUX_IMAGE" bash -lc '
             export PATH=$PATH:/usr/local/go/bin GOFLAGS=-buildvcs=false
             go version
             make fluxion-test
@@ -35,9 +49,23 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: docker pull "$FLUX_IMAGE"
+      # Every step below runs in a fresh container. The modules are fetched
+      # once, into a directory the later steps share, and the fetch is retried:
+      # the module proxy drops a download now and then.
+      - name: download Go modules
+        run: |
+          docker run --rm -v "$PWD":/src -v "$HOME/gomod":/root/go/pkg/mod -w /src "$FLUX_IMAGE" bash -lc '
+            export PATH=$PATH:/usr/local/go/bin GOFLAGS=-buildvcs=false
+            for attempt in 1 2 3 4 5; do
+              go mod download && exit 0
+              echo "go mod download failed (attempt $attempt); retrying"
+              sleep $((attempt * 5))
+            done
+            exit 1
+          '
       - name: make fluxcore-test   # spins up a broker via `flux start` and submits real jobs
         run: |
-          docker run --rm -v "$PWD":/src -w /src "$FLUX_IMAGE" bash -lc '
+          docker run --rm -v "$PWD":/src -v "$HOME/gomod":/root/go/pkg/mod -w /src "$FLUX_IMAGE" bash -lc '
             export PATH=$PATH:/usr/local/go/bin GOFLAGS=-buildvcs=false
             make fluxcore-test
           '
@@ -48,19 +76,33 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: docker pull "$FLUX_IMAGE"
+      # Every step below runs in a fresh container. The modules are fetched
+      # once, into a directory the later steps share, and the fetch is retried:
+      # the module proxy drops a download now and then.
+      - name: download Go modules
+        run: |
+          docker run --rm -v "$PWD":/src -v "$HOME/gomod":/root/go/pkg/mod -w /src "$FLUX_IMAGE" bash -lc '
+            export PATH=$PATH:/usr/local/go/bin GOFLAGS=-buildvcs=false
+            for attempt in 1 2 3 4 5; do
+              go mod download && exit 0
+              echo "go mod download failed (attempt $attempt); retrying"
+              sleep $((attempt * 5))
+            done
+            exit 1
+          '
       # Nothing stands in for Flux in these tests. Each one starts a real
       # Flux instance (`flux start --test-size=N`) and checks what the agent
       # did by asking it. On a machine with no flux they are skipped (the
       # pure-Go workflow); here FLUXQ_REQUIRE_FLUX makes that a failure.
       - name: make flux-test
         run: |
-          docker run --rm -v "$PWD":/src -w /src "$FLUX_IMAGE" bash -lc '
+          docker run --rm -v "$PWD":/src -v "$HOME/gomod":/root/go/pkg/mod -w /src "$FLUX_IMAGE" bash -lc '
             export PATH=$PATH:/usr/local/go/bin GOFLAGS=-buildvcs=false
             make flux-test
           '
       - name: make agent-e2e   # the real binary: hardened control plane (TLS) + site agent + a Flux instance as the site
         run: |
-          docker run --rm -v "$PWD":/src -w /src "$FLUX_IMAGE" bash -lc '
+          docker run --rm -v "$PWD":/src -v "$HOME/gomod":/root/go/pkg/mod -w /src "$FLUX_IMAGE" bash -lc '
             export PATH=$PATH:/usr/local/go/bin GOFLAGS=-buildvcs=false
             make agent-e2e
           '
@@ -71,9 +113,23 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: docker pull "$FLUX_IMAGE"
+      # Every step below runs in a fresh container. The modules are fetched
+      # once, into a directory the later steps share, and the fetch is retried:
+      # the module proxy drops a download now and then.
+      - name: download Go modules
+        run: |
+          docker run --rm -v "$PWD":/src -v "$HOME/gomod":/root/go/pkg/mod -w /src "$FLUX_IMAGE" bash -lc '
+            export PATH=$PATH:/usr/local/go/bin GOFLAGS=-buildvcs=false
+            for attempt in 1 2 3 4 5; do
+              go mod download && exit 0
+              echo "go mod download failed (attempt $attempt); retrying"
+              sleep $((attempt * 5))
+            done
+            exit 1
+          '
       - name: make all   # links the real matcher AND libflux dispatch into one binary
         run: |
-          docker run --rm -v "$PWD":/src -w /src "$FLUX_IMAGE" bash -lc '
+          docker run --rm -v "$PWD":/src -v "$HOME/gomod":/root/go/pkg/mod -w /src "$FLUX_IMAGE" bash -lc '
             export PATH=$PATH:/usr/local/go/bin GOFLAGS=-buildvcs=false
             make all
             test -x bin/fluxq
