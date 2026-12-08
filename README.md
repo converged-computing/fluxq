@@ -205,6 +205,7 @@ export FLUXQ_ENROLL_TOKEN='fqe1....'     # not --token: a command line is visibl
 ./bin/fluxq agent init --dir ~/.fluxq-agent --cluster hazel --principal 'ed25519:...'
 unset FLUXQ_ENROLL_TOKEN
 $EDITOR ~/.fluxq-agent/policy.json        # the site's own limits; review them
+$EDITOR ~/.fluxq-agent/agent.yaml         # how the agent runs: every option, commented out at its default
 ./bin/fluxq agent run --dir ~/.fluxq-agent            # leave it running (--once: one pull, then exit)
 
 # 5. Back on your machine: submit as usual. The jobspec is signed on the way.
@@ -447,6 +448,9 @@ wait outweighs a subsystem the job asked for. An allocation you hold that is
 free now still comes first.
 
 ### The agent's options file
+
+[docs/agent.md](docs/agent.md) is the short guide to starting an agent, with
+the whole file as it is written.
 
 `fluxq agent init` writes `agent.yaml` beside the agent's key, with every
 option present, explained, and commented out at its default. `fluxq agent
