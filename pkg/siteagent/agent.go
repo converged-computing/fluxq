@@ -356,6 +356,11 @@ func Init(opt InitOptions) (Config, error) {
 			return cfg, err
 		}
 	}
+	// How the agent runs: every option, commented out at its default. One
+	// that is already there is the owner's and is left alone.
+	if _, err := WriteOptionsTemplate(opt.Dir); err != nil {
+		return cfg, err
+	}
 	return cfg, nil
 }
 

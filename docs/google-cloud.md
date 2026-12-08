@@ -147,6 +147,7 @@ export FLUXQ_ENROLL_TOKEN='fqe1....'
 fluxq agent init --dir ~/.fluxq-agent --cluster hazel --principal 'ed25519:...'
 unset FLUXQ_ENROLL_TOKEN
 $EDITOR ~/.fluxq-agent/policy.json             # the site's limits; review them
+$EDITOR ~/.fluxq-agent/agent.yaml              # how the agent runs; every option is there, commented out
 fluxq agent run --dir ~/.fluxq-agent           # leave it running
 ```
 

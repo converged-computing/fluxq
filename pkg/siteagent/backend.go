@@ -32,25 +32,37 @@ type Backend interface {
 	Cancel(id string) error
 }
 
-// BackendFor is the backend for a scheduler by the name a site was enrolled
-// with (`fluxq enroll --manager`).
-func BackendFor(manager string) (Backend, error) {
+// Managers are the schedulers an agent can drive, by the name a site is
+// enrolled with (`fluxq enroll --manager`).
+var Managers = []string{"flux", "slurm"}
+
+// BackendFor is the backend for a scheduler, set up from the agent's options.
+func BackendFor(manager string, opt Resolved) (Backend, error) {
 	switch manager {
 	case "flux":
 		return Flux{}, nil
 	case "slurm":
 		return Slurm{}, nil
 	}
-	return nil, fmt.Errorf("this agent drives flux and slurm; no backend for manager %q", manager)
+	return nil, fmt.Errorf("this agent drives %s; no backend for manager %q", strings.Join(Managers, ", "), manager)
 }
 
-// BackendOf is the backend for an enrolled agent directory.
+// BackendOf is the backend for an enrolled agent directory, with the options
+// in its options file.
 func BackendOf(dir string) (Backend, error) {
 	cfg, err := ReadConfig(dir)
 	if err != nil {
 		return nil, err
 	}
-	return BackendFor(cfg.Manager)
+	opt, err := LoadOptions(OptionsPath(dir))
+	if err != nil {
+		return nil, err
+	}
+	resolved, err := opt.Resolve()
+	if err != nil {
+		return nil, err
+	}
+	return BackendFor(cfg.Manager, resolved)
 }
 
 type JobStatus struct {
