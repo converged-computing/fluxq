@@ -22,10 +22,35 @@ type Backend interface {
 	Name() string
 	// Resources describes what the user can reach here, as containment JGF.
 	Resources(cluster string) (*graph.JGF, error)
+	// Render turns the jobspec the user signed into what Submit takes here,
+	// tagged with the piece of work it is. It decides nothing: the job has
+	// already passed the signature and policy checks.
+	Render(signed []byte, work string, attempt int) (native []byte, err error)
 	// Submit hands a rendered native job to the scheduler.
 	Submit(native []byte) (id string, err error)
 	Status(id string) (JobStatus, error)
 	Cancel(id string) error
+}
+
+// BackendFor is the backend for a scheduler by the name a site was enrolled
+// with (`fluxq enroll --manager`).
+func BackendFor(manager string) (Backend, error) {
+	switch manager {
+	case "flux":
+		return Flux{}, nil
+	case "slurm":
+		return Slurm{}, nil
+	}
+	return nil, fmt.Errorf("this agent drives flux and slurm; no backend for manager %q", manager)
+}
+
+// BackendOf is the backend for an enrolled agent directory.
+func BackendOf(dir string) (Backend, error) {
+	cfg, err := ReadConfig(dir)
+	if err != nil {
+		return nil, err
+	}
+	return BackendFor(cfg.Manager)
 }
 
 type JobStatus struct {
@@ -93,6 +118,10 @@ func (f Flux) Resources(cluster string) (*graph.JGF, error) {
 		return nil, err
 	}
 	return graph.BuildContainment(cluster, "flux", "agent://"+cluster, groups, nil), nil
+}
+
+func (f Flux) Render(signed []byte, work string, attempt int) ([]byte, error) {
+	return RenderFlux(signed, work, attempt)
 }
 
 func (f Flux) Submit(native []byte) (string, error) {

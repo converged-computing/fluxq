@@ -103,13 +103,13 @@ func runEnroll(args []string) error {
 	fs := flag.NewFlagSet("enroll", flag.ExitOnError)
 	server := serverFlag(fs)
 	cluster := fs.String("cluster", "", "name the site will have in the fleet")
-	manager := fs.String("manager", "flux", "the site's scheduler")
+	manager := fs.String("manager", "flux", "the site's scheduler, which its agent will drive: flux | slurm (slurm is not yet tested on a real cluster)")
 	allocations := fs.Bool("allocations", false, "let the agent add allocations the user makes at the site (`fluxq agent alloc`) as owned clusters, used ahead of the shared queue")
 	owned := fs.Bool("owned", false, "the resources are an allocation you hold (allocate from them) rather than a shared queue (submit and wait)")
 	ttl := fs.Duration("ttl", 15*time.Minute, "how long the token can be used")
 	_ = fs.Parse(args)
 	if *cluster == "" {
-		return fmt.Errorf("usage: fluxq enroll --cluster NAME [--manager flux] [--owned] [--allocations] [--ttl 15m]")
+		return fmt.Errorf("usage: fluxq enroll --cluster NAME [--manager flux|slurm] [--owned] [--allocations] [--ttl 15m]")
 	}
 	req := map[string]any{"cluster": *cluster, "manager": *manager, "owned": *owned, "ttl_s": int(ttl.Seconds())}
 	if *allocations {
@@ -218,15 +218,16 @@ func runAgent(args []string) error {
 			return fmt.Errorf("usage: fluxq agent run --dir D [--once]")
 		}
 		logger := log.New(os.Stdout, "agent ", log.Ltime)
-		a, err := siteagent.Open(*dir, siteagent.Flux{}, logger)
+		backend, err := siteagent.BackendOf(*dir)
+		if err != nil {
+			return err
+		}
+		a, err := siteagent.Open(*dir, backend, logger)
 		if err != nil {
 			return err
 		}
 		if *longPoll {
 			a.Config.LongPoll = true
-		}
-		if a.Config.Manager != "flux" {
-			return fmt.Errorf("this agent only drives flux; cluster %q was enrolled with manager %q", a.Config.Cluster, a.Config.Manager)
 		}
 		mode := "plain pull"
 		if a.Config.LongPoll {
@@ -275,7 +276,11 @@ func runAgent(args []string) error {
 				}
 			}
 		}
-		a, err := siteagent.NewAllocation(*dir, siteagent.Flux{}, siteagent.AllocRequest{Name: *name, Nodes: *nodes,
+		backend, err := siteagent.BackendOf(*dir)
+		if err != nil {
+			return err
+		}
+		a, err := siteagent.NewAllocation(*dir, backend, siteagent.AllocRequest{Name: *name, Nodes: *nodes,
 			Walltime: *walltime, Queue: *queue, Bank: *bank}, time.Now())
 		if err != nil {
 			return err
@@ -300,11 +305,19 @@ func runAgent(args []string) error {
 		if err != nil {
 			return err
 		}
+		backend, err := siteagent.BackendOf(*dir)
+		if err != nil {
+			return err
+		}
+		allocator, ok := backend.(siteagent.Allocator)
+		if !ok {
+			return fmt.Errorf("the %s backend cannot make allocations", backend.Name())
+		}
 		tw := tabwriter.NewWriter(os.Stdout, 0, 2, 2, ' ', 0)
 		fmt.Fprintln(tw, "NAME\tCLUSTER\tNATIVE\tNODES\tSTATE")
 		for _, a := range list {
 			state := "over"
-			if st, err := (siteagent.Flux{}).Allocation(a.Native); err != nil {
+			if st, err := allocator.Allocation(a.Native); err != nil {
 				state = "unknown (" + err.Error() + ")"
 			} else if st.State == protocol.AllocActive {
 				state = "active, " + time.Until(st.ExpiresAt).Round(time.Second).String() + " left"
@@ -322,7 +335,11 @@ func runAgent(args []string) error {
 		if *dir == "" || *name == "" {
 			return fmt.Errorf("usage: fluxq agent release --dir D --name A")
 		}
-		if err := siteagent.ReleaseAllocation(*dir, siteagent.Flux{}, *name); err != nil {
+		backend, err := siteagent.BackendOf(*dir)
+		if err != nil {
+			return err
+		}
+		if err := siteagent.ReleaseAllocation(*dir, backend, *name); err != nil {
 			return err
 		}
 		fmt.Println("released", *name)
