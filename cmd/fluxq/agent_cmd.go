@@ -103,13 +103,13 @@ func runEnroll(args []string) error {
 	fs := flag.NewFlagSet("enroll", flag.ExitOnError)
 	server := serverFlag(fs)
 	cluster := fs.String("cluster", "", "name the site will have in the fleet")
-	manager := fs.String("manager", "flux", "the site's scheduler, which its agent will drive: flux | slurm (slurm is not yet tested on a real cluster)")
+	manager := fs.String("manager", "flux", "the site's scheduler, which its agent will drive: flux | slurm | kubernetes (slurm is not yet tested on a real cluster)")
 	allocations := fs.Bool("allocations", false, "let the agent add allocations the user makes at the site (`fluxq agent alloc`) as owned clusters, used ahead of the shared queue")
 	owned := fs.Bool("owned", false, "the resources are an allocation you hold (allocate from them) rather than a shared queue (submit and wait)")
 	ttl := fs.Duration("ttl", 15*time.Minute, "how long the token can be used")
 	_ = fs.Parse(args)
 	if *cluster == "" {
-		return fmt.Errorf("usage: fluxq enroll --cluster NAME [--manager flux|slurm] [--owned] [--allocations] [--ttl 15m]")
+		return fmt.Errorf("usage: fluxq enroll --cluster NAME [--manager flux|slurm|kubernetes] [--owned] [--allocations] [--ttl 15m]")
 	}
 	known := false
 	for _, m := range siteagent.Managers {

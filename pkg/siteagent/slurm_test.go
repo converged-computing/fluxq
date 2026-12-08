@@ -343,7 +343,7 @@ func TestBackendForManager(t *testing.T) {
 		t.Error("an unknown scheduler has no backend")
 	}
 	// Allocations are built for Flux only; the others must say so, not pretend.
-	for _, be := range []Backend{Slurm{}} {
+	for _, be := range []Backend{Slurm{}, Kubernetes{}} {
 		if _, ok := be.(Allocator); ok {
 			t.Errorf("%s is not expected to make allocations yet; update the docs and this test together", be.Name())
 		}

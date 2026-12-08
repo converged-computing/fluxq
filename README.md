@@ -227,11 +227,12 @@ Every agent command, and where it is run:
 | command | run it | what it does |
 |---|---|---|
 | `fluxq key generate [--out PATH]` | your machine | makes your user key; never overwrites one |
-| `fluxq enroll --cluster N [--manager flux\|slurm] [--allocations] [--owned] [--ttl 15m]` | your machine | prints a single-use token for one site, and says which scheduler its agent will drive |
+| `fluxq enroll --cluster N [--manager flux\|slurm\|kubernetes] [--allocations] [--owned] [--ttl 15m]` | your machine | prints a single-use token for one site, and says which scheduler its agent will drive |
 | `fluxq agents` | your machine | enrolled agents, their allocations, `ok` or why not |
 | `fluxq agent revoke --id A` | your machine | cuts an agent off; its work is planned again |
 | `FLUXQ_ENROLL_TOKEN=T fluxq agent init --dir D --principal PUB [--cluster NAME]` | the site | spends the token, makes the agent key, writes `policy.json` |
-| `fluxq agent run --dir D [--once] [--long-poll] [--wait fcfs\|windowed] [--decline-over-wait 30m]` | the site | pulls offers, submits to the site's scheduler as you, reports back; the last two choose how the site estimates its wait and whether it turns work away (below) |
+| `fluxq agent run --dir D [--once] [--config FILE] [--long-poll] [--wait fcfs\|windowed] [--decline-over-wait 30m]` | the site | pulls offers, submits to the site's scheduler as you, reports back; the last two choose how the site estimates its wait and whether it turns work away (below) |
+| `fluxq agent options --dir D` | the site | the options in effect; writes the commented `agent.yaml` template if there is none |
 | `fluxq agent pause --dir D [--reason WHY]` | the site | the running agent takes no new work from its next pull on; jobs already there keep running and are still reported, and a job that was on its way waits for the site |
 | `fluxq agent resume --dir D` | the site | the agent takes work again |
 | `fluxq agent alloc --dir D --nodes N --time 1h [--name A] [--queue Q] [--bank B]` | the site | asks the site scheduler for an allocation |
@@ -249,12 +250,29 @@ commands. Which one is decided when the site is enrolled:
 |---|---|---|
 | `flux` (default) | `flux` | tested against real Flux instances on every pull request |
 | `slurm` | `sinfo`, `sbatch`, `scontrol`, `sacct`, `squeue`, `scancel` | **not yet run on a real Slurm.** Written from Slurm's documented formats and tested against canned output only; `pkg/siteagent/slurm.go` lists what to check on a real cluster. No allocations yet |
+| `kubernetes` | `kubectl` | tested against a real cluster (kind) on every pull request: `make kubernetes-test`. One node and one task per job, run as one pod; no wait estimate and no allocations yet |
 
 A Flux jobspec is given to Flux unchanged. For Slurm it is translated into a
 batch script (nodes, tasks, cores per task, GPUs per node, time limit, queue
 as partition, bank as account, environment, working directory, and the
 command under `srun`); a jobspec that cannot be translated faithfully is
 refused.
+
+For Kubernetes it becomes a `batch/v1` Job: one pod, one container running
+the jobspec's command directly (no shell), with the cores and GPUs asked for
+as requests and limits and the time limit as the Job's deadline. The image is
+the jobspec's `attributes.user.image`, or the site's default from its options
+file. A jobspec for more than one node or task is refused: that is one
+parallel program on an HPC scheduler and would become independent copies
+here; running it properly needs an operator, which is not built in.
+
+```bash
+./bin/fluxq enroll --cluster kube --manager kubernetes
+# at the cluster, with kubectl able to reach it:
+FLUXQ_ENROLL_TOKEN='fqe1....' ./bin/fluxq agent init --dir ~/.fluxq-agent --principal 'ed25519:...'
+$EDITOR ~/.fluxq-agent/agent.yaml       # kubernetes: namespace, context, default image
+./bin/fluxq agent run --dir ~/.fluxq-agent
+```
 
 #### Try all of it on one machine
 
@@ -427,6 +445,32 @@ early, so a job rarely waits longer than this says. The wait is one term of
 the score: a long queue outweighs a better fit, a few seconds does not, and no
 wait outweighs a subsystem the job asked for. An allocation you hold that is
 free now still comes first.
+
+### The agent's options file
+
+`fluxq agent init` writes `agent.yaml` beside the agent's key, with every
+option present, explained, and commented out at its default. `fluxq agent
+run --dir D` reads it, so starting the agent is the same command every time;
+a flag on `agent run` overrides the file for that run, `--config FILE` names
+a different one, and `fluxq agent options --dir D` shows what is in effect
+(and writes the template into a directory enrolled before there was one). An
+option the agent does not know stops it from starting, so a misspelling is
+not silently ignored.
+
+```yaml
+#long_poll: false
+#wait: fcfs
+#decline_over_wait: 0s
+#kubernetes:
+#  kubeconfig: ""
+#  context: ""
+#  namespace: default
+#  image: ""
+```
+
+This is not the site's policy. `policy.json` says what the site will run and
+for whom and is always checked first; `agent.yaml` says how the agent goes
+about it, and nothing in it can let in work that policy refuses.
 
 ### What the site decides for itself
 

@@ -34,7 +34,7 @@ type Backend interface {
 
 // Managers are the schedulers an agent can drive, by the name a site is
 // enrolled with (`fluxq enroll --manager`).
-var Managers = []string{"flux", "slurm"}
+var Managers = []string{"flux", "slurm", "kubernetes"}
 
 // BackendFor is the backend for a scheduler, set up from the agent's options.
 func BackendFor(manager string, opt Resolved) (Backend, error) {
@@ -43,6 +43,8 @@ func BackendFor(manager string, opt Resolved) (Backend, error) {
 		return Flux{}, nil
 	case "slurm":
 		return Slurm{}, nil
+	case "kubernetes":
+		return Kubernetes{Options: opt.Kubernetes}, nil
 	}
 	return nil, fmt.Errorf("this agent drives %s; no backend for manager %q", strings.Join(Managers, ", "), manager)
 }
