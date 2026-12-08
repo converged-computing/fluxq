@@ -237,6 +237,10 @@ const (
 	// CodePaused answers an offer that reached a paused agent. It is not a
 	// refusal of the job: the job goes back to waiting for the site.
 	CodePaused = "paused"
+	// CodeDeclined: the site's policy allows the work, and the site chose
+	// not to take it now (its queue is too deep, say). It is the site's
+	// judgement, not a fault in the job; the work can go elsewhere.
+	CodeDeclined = "declined"
 )
 
 // ---- update ----

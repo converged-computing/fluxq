@@ -610,3 +610,18 @@ func TestServerDefault(t *testing.T) {
 	check(env)
 	check(flagged, "--server", flagged)
 }
+
+// How the site estimates and decides is chosen when its agent is started, and
+// a choice that does not exist is refused before anything runs.
+func TestAgentRunRefusesUnknownChoices(t *testing.T) {
+	dir := filepath.Join(isolate(t), "agent")
+	for name, args := range map[string][]string{
+		"an unknown wait estimator": {"run", "--dir", dir, "--once", "--wait", "oracle"},
+		"a negative wait limit":     {"run", "--dir", dir, "--once", "--decline-over-wait", "-5m"},
+	} {
+		err := runAgent(args)
+		if err == nil || strings.Contains(err.Error(), "not an enrolled agent directory") {
+			t.Errorf("%s: want the flag refused, got %v", name, err)
+		}
+	}
+}

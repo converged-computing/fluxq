@@ -213,9 +213,18 @@ func runAgent(args []string) error {
 		dir := fs.String("dir", "", "agent directory")
 		once := fs.Bool("once", false, "do one pull and exit")
 		longPoll := fs.Bool("long-poll", false, "let the control plane hold each pull open (up to one interval) so offers arrive at once; default is a plain pull per interval")
+		waitEst := fs.String("wait", "fcfs", "how the site estimates a new job's wait: fcfs (the queue played forward first come, first served) | windowed (that, corrected by how this agent's recent jobs really fared)")
+		declineOver := fs.Duration("decline-over-wait", 0, "turn away work the site's policy allows when it would wait in the shared queue longer than this, so it is placed somewhere it starts sooner (0: take all that policy allows)")
 		_ = fs.Parse(args[1:])
 		if *dir == "" {
-			return fmt.Errorf("usage: fluxq agent run --dir D [--once]")
+			return fmt.Errorf("usage: fluxq agent run --dir D [--once] [--long-poll] [--wait fcfs|windowed] [--decline-over-wait 30m]")
+		}
+		estimator, err := siteagent.WaitEstimatorFor(*waitEst)
+		if err != nil {
+			return err
+		}
+		if *declineOver < 0 {
+			return fmt.Errorf("--decline-over-wait cannot be negative")
 		}
 		logger := log.New(os.Stdout, "agent ", log.Ltime)
 		backend, err := siteagent.BackendOf(*dir)
@@ -228,6 +237,10 @@ func runAgent(args []string) error {
 		}
 		if *longPoll {
 			a.Config.LongPoll = true
+		}
+		a.Estimator = estimator
+		if *declineOver > 0 {
+			a.Decider = siteagent.DeclineOverWait{MaxWaitS: int(declineOver.Seconds())}
 		}
 		mode := "plain pull"
 		if a.Config.LongPoll {

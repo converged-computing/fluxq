@@ -115,6 +115,13 @@ type entry struct {
 	// Alloc is the allocation the job was submitted into; empty is the
 	// site's shared queue.
 	Alloc string `json:"alloc,omitempty"`
+	// For a job in the shared queue that has not started yet: its size,
+	// when it was submitted, and how long the first-come-first-served
+	// estimate said it would wait. When it starts, the three become a
+	// WaitObservation and are cleared.
+	Nodes       int        `json:"nodes,omitempty"`
+	SubmittedAt *time.Time `json:"submitted_at,omitempty"`
+	PredictedS  *int       `json:"predicted_s,omitempty"`
 }
 
 func (e entry) over() bool {
@@ -136,6 +143,9 @@ type state struct {
 	Outbox     []protocol.Envelope `json:"outbox"`   // sent, not yet acknowledged
 	Work       map[string]*entry   `json:"work"`
 	Statements map[string]*used    `json:"statements"`
+	// WaitObs is what lately happened to our own jobs in the shared queue,
+	// oldest first, for a WaitEstimator that learns from it.
+	WaitObs []WaitObservation `json:"wait_obs,omitempty"`
 }
 
 // Agent is a running site agent.
@@ -148,6 +158,11 @@ type Agent struct {
 	HTTP    *http.Client
 	// Transport defaults to signed pull over HTTPS.
 	Transport Transport
+	// Estimator says how long a new job would wait here; nil is FCFS.
+	Estimator WaitEstimator
+	// Decider is asked about each offer the site's policy allows; nil takes
+	// them all. It is consulted after policy, never in place of it.
+	Decider Decider
 
 	key   ed25519.PrivateKey
 	keyID string
@@ -156,6 +171,9 @@ type Agent struct {
 	sliceHash  string // hash of our current graph
 	sliceJSON  []byte
 	sliceKnown string // hash the control plane said it holds
+
+	baseWait []protocol.ETABucket // the last FCFS estimate, before any correction
+	sentWait []protocol.ETABucket // the last estimate reported
 
 	paused     bool                   // what the last heartbeat said
 	owned      map[string]*ownedAlloc // allocations held here, by name
@@ -621,7 +639,13 @@ func (a *Agent) heartbeat() (protocol.Heartbeat, error) {
 		if q, err := qr.Queue(); err != nil {
 			a.logf("queue: %v", err)
 		} else {
-			hb.ETABuckets = WaitBuckets(q)
+			est := a.Estimator
+			if est == nil {
+				est = FCFS{}
+			}
+			a.baseWait = WaitBuckets(q)
+			a.sentWait = waitBuckets(q, est, a.st.WaitObs)
+			hb.ETABuckets = a.sentWait
 		}
 	}
 	a.reportOwned(&hb)
@@ -787,10 +811,33 @@ func (a *Agent) refresh(e *entry) {
 	if st.State == e.State {
 		return
 	}
+	a.observeWait(e, st.State)
 	e.State = st.State
 	a.send(protocol.TypeUpdate, protocol.Update{Work: e.Work, Attempt: e.Attempt, State: st.State,
 		Native: e.Native, Exit: st.Exit, Detail: st.Detail, At: a.now().UTC()})
 	a.logf("work %s (%s) -> %s", workKey(e.Work, e.Attempt), e.Native, st.State)
+}
+
+// observeWait notes how long one of our jobs really waited, the first time
+// it is seen to have started, beside what was predicted for it. The wait is
+// measured to when the agent noticed, so it is late by up to one pull.
+func (a *Agent) observeWait(e *entry, next string) {
+	if e.PredictedS == nil || e.SubmittedAt == nil || e.State != protocol.WorkPending {
+		return
+	}
+	predicted, submitted := *e.PredictedS, *e.SubmittedAt
+	e.PredictedS, e.SubmittedAt = nil, nil
+	if next == protocol.WorkCancelled {
+		return // it never started; nothing was learned
+	}
+	actual := int(a.now().Sub(submitted) / time.Second)
+	if actual < 0 {
+		return
+	}
+	a.st.WaitObs = append(a.st.WaitObs, WaitObservation{Nodes: e.Nodes, PredictedS: predicted, ActualS: min(actual, maxWaitS)})
+	if over := len(a.st.WaitObs) - maxWaitObs; over > 0 {
+		a.st.WaitObs = append([]WaitObservation(nil), a.st.WaitObs[over:]...)
+	}
 }
 
 func (a *Agent) handle(env protocol.Envelope) {
@@ -910,6 +957,28 @@ func (a *Agent) offer(o protocol.Offer) {
 		a.reject(o, reasonOf(err))
 		return
 	}
+	// The job is signed by someone this site trusts and is inside its
+	// policy. Only now is the site's own judgement asked, and all it can say
+	// is "not now".
+	nodes := 0
+	if js, err := parseStrict(stmt.Jobspec); err == nil {
+		nodes = js.Nodes()
+		if a.Decider != nil {
+			f := OfferFacts{Work: o.Work, Principal: stmt.Principal, Target: o.Target, Nodes: nodes,
+				CoresPerNode: js.CoresPerNode(), GPUsPerNode: js.GPUsPerNode(),
+				DurationS: int(js.Duration() / time.Second), Active: a.active()}
+			f.EstWaitS, f.WaitKnown = waitFor(a.sentWait, nodes)
+			if d := a.Decider.Offer(f); !d.Accept {
+				detail := protocol.Clean(d.Detail, 300)
+				if detail == "" {
+					detail = "the site chose not to take this now"
+				}
+				a.reject(o, protocol.Reason{Code: protocol.CodeDeclined, Detail: detail, RetryAfterS: min(max(d.RetryAfterS, 0), 86400)})
+				a.logf("DECLINE %s (%s): %s", key, a.Decider.Name(), detail)
+				return
+			}
+		}
+	}
 	native, err := backend.Render(stmt.Jobspec, o.Work, o.Attempt)
 	if err != nil {
 		a.reject(o, protocol.Reason{Code: protocol.CodeUnsupported, Detail: "cannot render: " + err.Error()})
@@ -936,6 +1005,12 @@ func (a *Agent) offer(o protocol.Offer) {
 		return
 	}
 	e.Native, e.State = id, protocol.WorkPending
+	if into == nil && nodes > 0 {
+		if predicted, known := waitFor(a.baseWait, nodes); known {
+			at := now
+			e.Nodes, e.SubmittedAt, e.PredictedS = nodes, &at, &predicted
+		}
+	}
 	a.send(protocol.TypeAccept, protocol.Accept{Work: o.Work, Attempt: o.Attempt, Native: id})
 	a.logf("ACCEPT %s as %s (signed by %s)", key, id, stmt.Principal)
 }
@@ -990,4 +1065,10 @@ func (a *Agent) prune() {
 			delete(a.st.Work, k)
 		}
 	}
+}
+
+// WaitObservations is what the agent has lately seen of its own jobs' waits
+// in the shared queue, oldest first.
+func (a *Agent) WaitObservations() []WaitObservation {
+	return append([]WaitObservation(nil), a.st.WaitObs...)
 }
