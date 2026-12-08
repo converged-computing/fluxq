@@ -1221,3 +1221,128 @@ func TestJobGoesToTheSiteWhereItStartsSooner(t *testing.T) {
 		t.Errorf("hazel is idle again and reports a wait of %ds (known=%v)", w, known)
 	}
 }
+
+// recorder is a Decider that notes every offer it is asked about.
+type recorder struct {
+	asked  []siteagent.OfferFacts
+	answer siteagent.Decision
+}
+
+func (r *recorder) Name() string { return "recorder" }
+func (r *recorder) Offer(f siteagent.OfferFacts) siteagent.Decision {
+	r.asked = append(r.asked, f)
+	return r.answer
+}
+
+// Policy is the first thing an offer meets. Whatever decides about offers is
+// asked only about work the site's policy already allows, and can only turn
+// work away: it never sees, and cannot let in, a job that policy refuses.
+func TestPolicyComesBeforeAnyDecider(t *testing.T) {
+	r := newRig(t)
+	d := &recorder{answer: siteagent.Decision{Accept: true}}
+	r.agent.Decider = d
+	r.pull()
+
+	// Outside policy (two nodes; the site allows one): refused, and the
+	// decider is never asked, even though it would have said yes.
+	big := r.submit(jobJSON(2, 60, "hostname"))
+	r.m.Step()
+	r.pull()
+	r.pull()
+	if len(d.asked) != 0 {
+		t.Fatalf("the decider was asked about a job policy refuses: %+v", d.asked)
+	}
+	r.m.Step() // nowhere else to offer it
+	if j := r.job(big); j.State != queue.Failed || !strings.Contains(j.Note, "site policy allows 1") {
+		t.Fatalf("the job policy refuses: %s %q", j.State, j.Note)
+	}
+	if n := r.inst.Count(); n != 0 {
+		t.Fatalf("flux was given %d jobs", n)
+	}
+
+	// Inside policy: now it is asked, and told what the job is.
+	ok := r.submit(jobJSON(1, 60, "hostname"))
+	r.m.Step()
+	r.pull()
+	if len(d.asked) != 1 {
+		t.Fatalf("the decider was asked %d times about one allowed job", len(d.asked))
+	}
+	f := d.asked[0]
+	if f.Nodes != 1 || f.DurationS != 60 || f.Target != protocol.TargetShared ||
+		f.Principal != identity.KeyID(r.pub) || !f.WaitKnown || f.EstWaitS != 0 {
+		t.Errorf("what the decider was told: %+v", f)
+	}
+	native := r.inst.WaitCount(1)[0].ID
+	if res := r.inst.WaitResult(native); res != "COMPLETED" {
+		t.Fatalf("the job the decider accepted ended %s", res)
+	}
+	r.advance(7 * time.Second)
+	r.pull()
+	r.pull()
+	r.want(ok, queue.Completed)
+	// What happened to it is remembered beside what was predicted, for an
+	// estimator that learns: predicted to start at once, seen 7s later.
+	seen := r.agent.WaitObservations()
+	if len(seen) != 1 || seen[0].Nodes != 1 || seen[0].PredictedS != 0 || seen[0].ActualS != 7 {
+		t.Errorf("observed waits: %+v", seen)
+	}
+
+	// It may say "not now". The job is not run here, and says why.
+	d.answer = siteagent.Decision{Detail: "busy thinking", RetryAfterS: 120}
+	no := r.submit(jobJSON(1, 60, "hostname"))
+	r.m.Step()
+	r.pull()
+	r.pull()
+	r.m.Step() // nowhere else to offer it
+	if j := r.job(no); j.State != queue.Failed || !strings.Contains(j.Note, "busy thinking") || !strings.Contains(j.Note, protocol.CodeDeclined) {
+		t.Errorf("a job the site declined: %s %q", j.State, j.Note)
+	}
+	if n := r.inst.Count(); n != 1 {
+		t.Errorf("flux has %d jobs; a declined job must not be submitted", n)
+	}
+}
+
+// A site that will not take work that would sit in its queue: hazel is deep
+// with other people's jobs and declines, and the job runs at birch.
+func TestSiteDeclinesWorkThatWouldWaitTooLong(t *testing.T) {
+	r := newRig(t)
+	r.agent.Decider = siteagent.DeclineOverWait{MaxWaitS: 300}
+	busy := r.inst.Flux("submit", "-N4", "-t", "10m", "sleep", "600")
+	r.inst.WaitState(busy, "RUN")
+	r.pull()
+
+	// Signed for hazel alone, it has nowhere else to go, and says why.
+	id := r.submitFor(jobJSON(1, 60, "hostname"), "hazel")
+	r.m.Step()
+	r.pull()
+	r.pull()
+	r.m.Step() // nowhere else to offer it
+	if j := r.job(id); j.State != queue.Failed || !strings.Contains(j.Note, "takes no work that would wait over 300s") {
+		t.Fatalf("declined at its only site: %s %q", j.State, j.Note)
+	}
+	if n := r.inst.Count(); n != 1 {
+		t.Fatalf("hazel's flux has %d jobs, want only the one that was there", n)
+	}
+
+	// Signed for hazel or birch, and offered to hazel first because birch has
+	// not reported yet: hazel declines, and it runs at birch.
+	birchFlux, birchInst := site(t, 4)
+	birch := r.enroll("birch", filepath.Join(t.TempDir(), "birch"), birchFlux)
+	id = r.submit(jobJSON(1, 60, "hostname"))
+	r.m.Step()
+	if j := r.want(id, queue.Offered); j.ClusterID != "hazel" {
+		t.Fatalf("offered to %s; this test needs it offered to hazel first", j.ClusterID)
+	}
+	r.pull() // hazel declines
+	r.step(birch)
+	r.pull()
+	r.m.Step()
+	if j := r.want(id, queue.Offered); j.ClusterID != "birch" {
+		t.Fatalf("after hazel declined it should be offered to birch, not %s (%s)", j.ClusterID, j.Note)
+	}
+	r.step(birch)
+	if res := birchInst.WaitResult(birchInst.WaitCount(1)[0].ID); res != "COMPLETED" {
+		t.Fatalf("the job at birch ended %s", res)
+	}
+	r.inst.Flux("cancel", "--all")
+}

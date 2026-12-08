@@ -154,17 +154,37 @@ func waitShapes(nodes int) []int {
 	return shapes
 }
 
-// WaitBuckets is the queue's estimate in the form a heartbeat carries.
+// WaitBuckets is the queue's first-come-first-served estimate in the form a
+// heartbeat carries.
 func WaitBuckets(q QueueState) []protocol.ETABucket {
+	return waitBuckets(q, FCFS{}, nil)
+}
+
+func waitBuckets(q QueueState, est WaitEstimator, seen []WaitObservation) []protocol.ETABucket {
 	shapes := waitShapes(q.Nodes)
-	waits := EstimateWait(q, shapes)
+	waits := est.Estimate(q, shapes, seen)
 	out := make([]protocol.ETABucket, 0, len(shapes))
 	for i, n := range shapes {
-		if waits[i] >= 0 {
-			out = append(out, protocol.ETABucket{Nodes: n, EstWaitS: waits[i]})
+		if i < len(waits) && waits[i] >= 0 {
+			out = append(out, protocol.ETABucket{Nodes: n, EstWaitS: min(waits[i], maxWaitS)})
 		}
 	}
 	return out
+}
+
+// waitFor reads an estimate for a job of the given size: the one for the
+// smallest size listed that is at least as large.
+func waitFor(buckets []protocol.ETABucket, nodes int) (seconds int, known bool) {
+	best := -1
+	for i, b := range buckets {
+		if b.Nodes >= nodes && (best < 0 || b.Nodes < buckets[best].Nodes) {
+			best = i
+		}
+	}
+	if best < 0 {
+		return 0, false
+	}
+	return buckets[best].EstWaitS, true
 }
 
 // Queue reads the instance's resources and every user's active jobs.

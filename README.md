@@ -231,7 +231,7 @@ Every agent command, and where it is run:
 | `fluxq agents` | your machine | enrolled agents, their allocations, `ok` or why not |
 | `fluxq agent revoke --id A` | your machine | cuts an agent off; its work is planned again |
 | `FLUXQ_ENROLL_TOKEN=T fluxq agent init --dir D --principal PUB [--cluster NAME]` | the site | spends the token, makes the agent key, writes `policy.json` |
-| `fluxq agent run --dir D [--once] [--long-poll]` | the site | pulls offers, submits to Flux as you, reports back |
+| `fluxq agent run --dir D [--once] [--long-poll] [--wait fcfs\|windowed] [--decline-over-wait 30m]` | the site | pulls offers, submits to the site's scheduler as you, reports back; the last two choose how the site estimates its wait and whether it turns work away (below) |
 | `fluxq agent pause --dir D [--reason WHY]` | the site | the running agent takes no new work from its next pull on; jobs already there keep running and are still reported, and a job that was on its way waits for the site |
 | `fluxq agent resume --dir D` | the site | the agent takes work again |
 | `fluxq agent alloc --dir D --nodes N --time 1h [--name A] [--queue Q] [--bank B]` | the site | asks the site scheduler for an allocation |
@@ -427,6 +427,23 @@ early, so a job rarely waits longer than this says. The wait is one term of
 the score: a long queue outweighs a better fit, a few seconds does not, and no
 wait outweighs a subsystem the job asked for. An allocation you hold that is
 free now still comes first.
+
+### What the site decides for itself
+
+Some judgements are the site's to make, and each is a function in the agent
+with a plain default and room for something that learns or reasons to stand
+in its place (`pkg/siteagent/decide.go`). Policy always comes first: an offer
+is checked against the signature and `policy.json` before any of this is
+asked, so what is described here can make a site take less work and never
+more.
+
+| judgement | `agent run` flag | choices |
+|---|---|---|
+| how long a new job would wait here | `--wait` | `fcfs` (default): the queue played forward first come, first served. `windowed`: that, corrected by how this agent's recent jobs really fared, over a sliding window, so it follows the site through the day |
+| whether to take an offer that policy allows | `--decline-over-wait 30m` | default: take all of it. With the flag, work that would wait in the shared queue longer than that is turned away, and the control plane offers it elsewhere |
+
+A job turned away by every site that could run it fails and says why; it is
+not held and tried again later.
 
 ### Choosing the match engines
 
