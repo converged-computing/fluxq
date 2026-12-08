@@ -232,7 +232,7 @@ Every agent command, and where it is run:
 | `fluxq agents` | your machine | enrolled agents, their allocations, `ok` or why not |
 | `fluxq agent revoke --id A` | your machine | cuts an agent off; its work is planned again |
 | `FLUXQ_ENROLL_TOKEN=T fluxq agent init --dir D --principal PUB [--cluster NAME]` | the site | spends the token, makes the agent key, writes `policy.json` |
-| `fluxq agent run --dir D [--once] [--config FILE] [--long-poll] [--wait fcfs\|windowed] [--decline-over-wait 30m]` | the site | pulls offers, submits to the site's scheduler as you, reports back; the last two choose how the site estimates its wait and whether it turns work away (below) |
+| `fluxq agent run --dir D [--once] [--config FILE] [--long-poll] [--wait fcfs\|windowed] [--decline-over-wait 30m] [--return-after 2h]` | the site | pulls offers, submits to the site's scheduler as you, reports back; the last three choose how the site estimates its wait, whether it turns work away, and whether it hands back work that does not start (below) |
 | `fluxq agent options --dir D` | the site | the options in effect; writes the commented `agent.yaml` template if there is none |
 | `fluxq agent pause --dir D [--reason WHY]` | the site | the running agent takes no new work from its next pull on; jobs already there keep running and are still reported, and a job that was on its way waits for the site |
 | `fluxq agent resume --dir D` | the site | the agent takes work again |
@@ -465,6 +465,7 @@ not silently ignored.
 #long_poll: false
 #wait: fcfs
 #decline_over_wait: 0s
+#return_after: 0s
 #kubernetes:
 #  kubeconfig: ""
 #  context: ""
@@ -490,8 +491,16 @@ more.
 | how long a new job would wait here | `--wait` | `fcfs` (default): the queue played forward first come, first served. `windowed`: that, corrected by how this agent's recent jobs really fared, over a sliding window, so it follows the site through the day |
 | whether to take an offer that policy allows | `--decline-over-wait 30m` | default: take all of it. With the flag, work that would wait in the shared queue longer than that is turned away, and the control plane offers it elsewhere |
 
-A job turned away by every site that could run it fails and says why; it is
-not held and tried again later.
+| whether to keep a job that is not starting | `--return-after 2h` | default: leave it in the queue. With the flag, a job the site took that has still not started after that long is removed from the shared queue and handed back, and the control plane places it again |
+
+Turning work away, or handing it back, says "not now" and nothing against
+the job. The control plane leaves that site alone for a while (the time the
+site suggests, five minutes if it suggests none) and offers the job to the
+next best site that could run it; when every such site has said not now, the
+job waits and the first of them is asked again when its time is up. `fluxq
+job ID` says which site that is and when. A job fails only when every site
+that could run it has refused it for a reason that will not change: it is
+outside the site's policy, or the site does not trust the signature.
 
 ### Choosing the match engines
 

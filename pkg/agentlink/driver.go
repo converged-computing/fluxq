@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/converged-computing/fluxq/pkg/cluster"
 	"github.com/converged-computing/fluxq/pkg/graph"
@@ -52,7 +53,7 @@ func (d *Driver) Submit(graph.ClusterGraph, cluster.Content) (string, error) {
 // native job from that, so nothing the control plane writes is ever executed
 // at a site.
 func (d *Driver) SubmitJob(target graph.ClusterGraph, j queue.Job) (string, queue.State, error) {
-	attempt := j.Reschedules + 1
+	attempt := j.Reschedules + j.Deferrals + 1
 	w, err := d.Link.Offer(target.ID, j.ID, attempt, j.Signed)
 	if err != nil {
 		return "", "", err
@@ -70,6 +71,16 @@ func (d *Driver) Status(_ graph.ClusterGraph, h string) (queue.State, string, er
 		return "", "", err
 	}
 	return w.State, w.Note, nil
+}
+
+// Deferred says whether a rejected attempt was only "not now", and how long
+// the site should be left alone (cluster.Deferrer).
+func (d *Driver) Deferred(_ graph.ClusterGraph, h string) (time.Duration, bool) {
+	work, attempt, err := parseHandle(h)
+	if err != nil {
+		return 0, false
+	}
+	return d.Link.Deferred(work, attempt)
 }
 
 func (d *Driver) Cancel(_ graph.ClusterGraph, h string) error {

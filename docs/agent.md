@@ -78,6 +78,15 @@ in front of it and edit the value:
 # Flag: --decline-over-wait
 #decline_over_wait: 0s
 
+# Hand back work the site took that has still not started after this long in
+# the shared queue: the agent removes it from the queue and the control plane
+# places it somewhere else (it may come back here later). A duration such as
+# 30m or 2h. 0s leaves a job queued for as long as the scheduler keeps it. A
+# job that has started is never taken back, nor is work in an allocation you
+# hold.
+# Flag: --return-after
+#return_after: 0s
+
 # Only for a site enrolled with --manager kubernetes. Ignored otherwise.
 #kubernetes:
 #  # The kubeconfig file and the context in it to use. Empty is kubectl's

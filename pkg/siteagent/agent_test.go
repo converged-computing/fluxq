@@ -105,6 +105,7 @@ func newRigWith(t *testing.T, engine matcher.Matcher) *rig {
 		Drivers: cluster.NewEmulatedRegistry(cluster.EmulatorConfig{}), Logger: log.New(io.Discard, "", 0)}
 	r.link = agentlink.New(agentlink.NewMemory(), agentlink.Config{HeartbeatInterval: hb})
 	r.link.Now = r.clock
+	r.m.Now = r.clock
 	agentlink.Wire(r.link, r.m)
 	r.server = api.NewServer(r.m)
 	r.server.Auth = api.NewAuth(r.pub)
@@ -1293,13 +1294,107 @@ func TestPolicyComesBeforeAnyDecider(t *testing.T) {
 	r.m.Step()
 	r.pull()
 	r.pull()
-	r.m.Step() // nowhere else to offer it
-	if j := r.job(no); j.State != queue.Failed || !strings.Contains(j.Note, "busy thinking") || !strings.Contains(j.Note, protocol.CodeDeclined) {
-		t.Errorf("a job the site declined: %s %q", j.State, j.Note)
+	// Nowhere else to offer it. "Not now" is not a refusal: the job waits
+	// for the site and says which, when, and what the site said.
+	r.m.Step()
+	j := r.job(no)
+	if j.State != queue.Submitted || !strings.Contains(j.Note, "busy thinking") || !strings.Contains(j.Note, protocol.CodeDeclined) ||
+		!strings.Contains(j.Note, "hazel is asked again at") || len(j.Declined) != 0 || j.Deferrals != 1 || j.Reschedules != 0 {
+		t.Fatalf("a job the site declined for now: %s %q %+v", j.State, j.Note, j)
 	}
 	if n := r.inst.Count(); n != 1 {
 		t.Errorf("flux has %d jobs; a declined job must not be submitted", n)
 	}
+	// The site asked to be left for two minutes, and is.
+	d.answer = siteagent.Decision{Accept: true}
+	r.advance(time.Minute)
+	r.pull()
+	r.pull()
+	if len(d.asked) != 2 {
+		t.Fatalf("the site was asked again before the time it gave: asked %d times", len(d.asked))
+	}
+	// When the time is up it is offered the same job again, as a new attempt.
+	r.advance(61 * time.Second)
+	r.pull()
+	r.pull()
+	r.pull()
+	if len(d.asked) != 3 {
+		t.Fatalf("the site was asked %d times; want a third, after its two minutes", len(d.asked))
+	}
+	if got := r.job(no); got.RemoteHandle != no+"#2" {
+		t.Errorf("the second offer is attempt 2: handle %q (%s %q)", got.RemoteHandle, got.State, got.Note)
+	}
+	if res := r.inst.WaitResult(r.inst.WaitCount(2)[0].ID); res != "COMPLETED" {
+		t.Errorf("the job, taken the second time, ended %s", res)
+	}
+}
+
+// A site can give back work it took. hazel takes a job, its queue does not
+// move, and after the site's own limit the agent removes the job from the
+// queue and hands it back unstarted. The job is not failed and hazel is not
+// struck off: it is left alone for a while and then asked again.
+func TestSiteHandsBackAJobThatDoesNotStart(t *testing.T) {
+	r := newRig(t)
+	r.agent.ReturnAfter = 10 * time.Minute
+	r.pull()
+	r.inst.Hold() // the site's queue stops moving
+
+	id := r.submit(jobJSON(1, 60, "hostname"))
+	r.m.Step()
+	r.pull()
+	r.pull()
+	r.want(id, queue.Pending)
+	native := r.inst.WaitCount(1)[0].ID
+
+	// Inside the limit it is left where it is.
+	r.advance(9 * time.Minute)
+	r.pull()
+	r.want(id, queue.Pending)
+	if j, _ := r.inst.Job(native); j.State == "INACTIVE" {
+		t.Fatalf("the job was removed before the limit: %+v", j)
+	}
+
+	// Past it, the agent takes it out of the queue: Flux itself says so.
+	r.advance(2 * time.Minute)
+	r.pull()
+	if res := r.inst.WaitResult(native); res != "CANCELED" {
+		t.Fatalf("the job handed back is %s at the site, want CANCELED", res)
+	}
+	r.pull() // the scheduler confirms it gone; the agent reports it returned
+	r.m.Step()
+	j := r.job(id)
+	if j.State != queue.Submitted || len(j.Declined) != 0 || j.Deferrals != 1 || j.Reschedules != 0 ||
+		!strings.Contains(j.Note, "handed the job back unstarted") || !strings.Contains(j.Note, "hazel is asked again at") {
+		t.Fatalf("a job handed back: %s %q %+v", j.State, j.Note, j)
+	}
+	if at := j.NotBefore["hazel"]; at.Sub(r.clock()) < 9*time.Minute || at.Sub(r.clock()) > 10*time.Minute {
+		t.Errorf("hazel is left alone until %s (now %s); want about its ten minutes", at, r.clock())
+	}
+	// Nothing was learned about the queue from a job that never started.
+	if seen := r.agent.WaitObservations(); len(seen) != 0 {
+		t.Errorf("a returned job was recorded as an observed wait: %+v", seen)
+	}
+
+	// The queue moves again; when hazel's time is up the job goes back
+	// there and runs.
+	r.inst.Release()
+	r.advance(10*time.Minute + time.Second)
+	r.pull()
+	r.pull()
+	r.pull()
+	jobs := r.inst.WaitCount(2)
+	var second string
+	for _, fj := range jobs {
+		if fj.ID != native {
+			second = fj.ID
+		}
+	}
+	if res := r.inst.WaitResult(second); res != "COMPLETED" {
+		t.Fatalf("the job, offered again, ended %s", res)
+	}
+	r.pull()
+	r.pull()
+	r.want(id, queue.Completed)
 }
 
 // A site that will not take work that would sit in its queue: hazel is deep
@@ -1311,14 +1406,16 @@ func TestSiteDeclinesWorkThatWouldWaitTooLong(t *testing.T) {
 	r.inst.WaitState(busy, "RUN")
 	r.pull()
 
-	// Signed for hazel alone, it has nowhere else to go, and says why.
+	// Signed for hazel alone, it has nowhere else to go. It is not failed:
+	// it waits for hazel, and says why.
 	id := r.submitFor(jobJSON(1, 60, "hostname"), "hazel")
 	r.m.Step()
 	r.pull()
 	r.pull()
 	r.m.Step() // nowhere else to offer it
-	if j := r.job(id); j.State != queue.Failed || !strings.Contains(j.Note, "takes no work that would wait over 300s") {
-		t.Fatalf("declined at its only site: %s %q", j.State, j.Note)
+	if j := r.job(id); j.State != queue.Submitted || !strings.Contains(j.Note, "takes no work that would wait over 300s") ||
+		!strings.Contains(j.Note, "hazel is asked again at") {
+		t.Fatalf("declined for now at its only site: %s %q", j.State, j.Note)
 	}
 	if n := r.inst.Count(); n != 1 {
 		t.Fatalf("hazel's flux has %d jobs, want only the one that was there", n)

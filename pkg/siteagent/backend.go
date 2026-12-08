@@ -71,11 +71,21 @@ type JobStatus struct {
 	State  string // protocol.Work*
 	Exit   *protocol.Exit
 	Detail string
+	// RetryAfterS goes with protocol.WorkReturned: how long the backend
+	// suggests leaving the site before the job is offered to it again.
+	RetryAfterS int
 }
+
+// A backend whose resources are made on demand (a cloud) may answer Status
+// with protocol.WorkReturned: the job was taken, what it needed could not be
+// had, and the backend has cleaned up after it. The agent passes that on and
+// the control plane places the job again. The schedulers here never say it;
+// for them the agent's own limit (Agent.ReturnAfter) does the same job.
 
 // Over reports a state no further report will follow.
 func (s JobStatus) Over() bool {
-	return s.State == protocol.WorkCompleted || s.State == protocol.WorkFailed || s.State == protocol.WorkCancelled
+	return s.State == protocol.WorkCompleted || s.State == protocol.WorkFailed ||
+		s.State == protocol.WorkCancelled || s.State == protocol.WorkReturned
 }
 
 // Flux drives a Flux instance through the flux command line. It never builds a

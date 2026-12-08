@@ -752,3 +752,87 @@ func TestWaitIsReadFromWhatTheSiteReported(t *testing.T) {
 		t.Error("an estimate the site no longer reports must not linger")
 	}
 }
+
+// "Not now" is told apart from "no". Work a site hands back unstarted, or
+// turns away because it is full, leaves the site somewhere the job may still
+// go, after the time the site asked for; a refusal on policy or trust does
+// not.
+func TestNotNowIsNotARefusal(t *testing.T) {
+	c := &clock{time.Now()}
+	l := New(NewMemory(), Config{})
+	l.Now = c.now
+	hooked(l)
+	hazel := join(t, l, "hazel")
+	report(t, l, c, hazel, "hazel", 2)
+	d := &Driver{Link: l}
+	seq := uint64(0)
+	say := func(typ protocol.Type, body any) {
+		t.Helper()
+		seq++
+		if _, err := l.Sync(hazel, protocol.Batch{Messages: []protocol.Envelope{msg(t, typ, hazel, seq, body)}}, 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	offer := func(work string) {
+		t.Helper()
+		if _, err := l.Offer("hazel", work, 1, signedJob(t)); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Taken, queued, and handed back unstarted.
+	offer("w1")
+	say(protocol.TypeAccept, protocol.Accept{Work: "w1", Attempt: 1, Native: "f1"})
+	if _, notNow := d.Deferred(graph.ClusterGraph{}, "w1#1"); notNow {
+		t.Fatal("work that is still queued at the site is not deferred")
+	}
+	say(protocol.TypeUpdate, protocol.Update{Work: "w1", Attempt: 1, State: protocol.WorkReturned, Detail: "no capacity for 4 instances", RetryAfterS: 900})
+	st, note, err := d.Status(graph.ClusterGraph{}, "w1#1")
+	if err != nil || st != queue.Rejected || !strings.Contains(note, "handed the job back unstarted") || !strings.Contains(note, "no capacity for 4 instances") {
+		t.Fatalf("returned work: %s %q %v", st, note, err)
+	}
+	if retry, notNow := d.Deferred(graph.ClusterGraph{}, "w1#1"); !notNow || retry != 15*time.Minute {
+		t.Errorf("returned work: deferred=%v retry=%s, want the site's 15m", notNow, retry)
+	}
+	// The site already removed it: there is nothing to cancel there, and a
+	// late word from the site cannot bring the attempt back.
+	if err := l.Cancel("w1", 1, "superseded"); err != nil {
+		t.Fatal(err)
+	}
+	if out, _ := l.Sync(hazel, protocol.Batch{Ack: 1}, 0); len(out.Messages) != 0 {
+		t.Errorf("a cancel was sent for work the site handed back: %+v", out.Messages)
+	}
+	say(protocol.TypeUpdate, protocol.Update{Work: "w1", Attempt: 1, State: protocol.WorkRunning})
+	if w, _ := l.Status("w1", 1); w.State != queue.Rejected {
+		t.Errorf("a returned attempt came back to life: %s", w.State)
+	}
+
+	for work, tc := range map[string]struct {
+		reason protocol.Reason
+		notNow bool
+		retry  time.Duration
+	}{
+		"w2": {protocol.Reason{Code: protocol.CodeDeclined, RetryAfterS: 120}, true, 2 * time.Minute},
+		"w3": {protocol.Reason{Code: protocol.CodeDeclined}, true, 5 * time.Minute},                              // no time given
+		"w4": {protocol.Reason{Code: protocol.CodeOverLimit, RetryAfterS: 30 * 24 * 3600}, true, 24 * time.Hour}, // bounded
+		"w5": {protocol.Reason{Code: protocol.CodePolicy, RetryAfterS: 60}, false, 0},
+		"w6": {protocol.Reason{Code: protocol.CodeUntrusted}, false, 0},
+		"w7": {protocol.Reason{Code: protocol.CodePaused}, false, 0}, // handled by the manager as its own case
+	} {
+		offer(work)
+		say(protocol.TypeReject, protocol.Reject{Work: work, Attempt: 1, Reason: tc.reason})
+		retry, notNow := d.Deferred(graph.ClusterGraph{}, work+"#1")
+		if notNow != tc.notNow || retry != tc.retry {
+			t.Errorf("%s (%s): deferred=%v retry=%s, want %v %s", work, tc.reason.Code, notNow, retry, tc.notNow, tc.retry)
+		}
+	}
+	// An offer that expired unanswered is not the site saying anything.
+	offer("w8")
+	c.t = c.t.Add(time.Hour)
+	if w, _ := l.Status("w8", 1); w.State != queue.Rejected {
+		t.Fatalf("an unanswered offer: %s", w.State)
+	}
+	if _, notNow := d.Deferred(graph.ClusterGraph{}, "w8#1"); notNow {
+		t.Error("an offer that expired unanswered was treated as \"not now\"")
+	}
+}

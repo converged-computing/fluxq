@@ -406,8 +406,140 @@ the user wrote saying what they may create. Thoughts so far:
   by principle not trusted with credentials **[open]**. This is the design
   question for the service interface.
 
-A "topology agent" was also mentioned as a candidate service; not yet
-described here.
+### Three service agents, as clarified 2026-12-08 (vsoch) [none built]
+
+1. **Topology agent.** A one-off run: start one instance of a cloud instance
+   type, run hwloc on it, return what it found, remove the instance. It gets
+   details about an instance type that the provider's catalogue does not
+   give (sockets, NUMA, caches, core layout, devices). Its output is a
+   description of hardware, which is what a descriptive subsystem is
+   (section 5), so it would be the first source of subsystems that nobody
+   wrote by hand. Smallest of the three: one instance, one command, one
+   result, bounded cost.
+2. **Shape provisioning.** Where the provider lets you choose the image and
+   the "t-shirt size" of a VM (Oxide on premises; AWS and others), the same
+   request can be met by fewer larger instances or more smaller ones. The
+   research question is which, for a given job: it trades application
+   performance (topology, memory per core, network between instances)
+   against cost, time to start, and what is available. Testable on a cloud
+   or on the Oxide cluster on premises, which is the more controlled of the
+   two. Depends on knowing what each shape really is, which the topology
+   agent provides.
+3. **Cluster provisioning.** A service that decides a Kubernetes cluster is
+   needed and creates it through the cloud's API, for work to be sent to
+   (the ephemeral case of the Kubernetes backend, section 8a).
+
+### What already exists outside this repository (vsoch, 2026-12-08)
+
+Read from the public READMEs on 2026-12-08; not run or verified here.
+
+- **converged-computing/cloud-topology.** The topology agent's results:
+  a catalogue, quota snapshot and hwloc captures for Google Cloud and AWS
+  (143 of 146 series in us-east-1), graphs at three levels, and one graph
+  database of both clouds (1,899 Google and 5,716 AWS exact offers). Its
+  `ingest` experiment takes a request for nodes of a shape, written as a
+  Flux jobspec, matches it against both clouds and ranks the offers: by
+  hourly price where known (AWS), otherwise by fit. A Google price feed and
+  Spot offers are noted there as missing. So the topology agent is built;
+  what is missing is its use from fluxq.
+- **converged-computing/jobscript-harvester.** About 783,000 unique Slurm,
+  PBS, LSF, Cobalt, OAR and Flux job scripts from 48,600 public
+  repositories, with labels parsed from their directives. Its `shapes`
+  experiment writes every script as a Flux jobspec resource tree, with keys
+  from exact to totals-only, and reads what each script runs (launcher,
+  program, modules). Its README notes the jobspecs have not been run through
+  Flux.
+- **converged-computing/manifest-harvester.** The same for Kubernetes
+  workload manifests (Jobs, MPIJobs, MiniClusters, and others).
+
+### Direction agreed 2026-12-08
+
+Cloud *provisioning* is on hold. The aim now is **choosing a shape and a
+cost**: given a job, which instance shape (and how many) should it run on,
+and what would it cost, without creating anything.
+
+Ideas for how these fit (Claude, 2026-12-08; not yet agreed):
+
+1. *Does the corpus go through our matchers?* Run the harvested shapes
+   through fluxq's engines (matchbox, foldmatch, Fluxion). The corpus has
+   not met a real matcher; this says how much of real-world demand the
+   system can express, and is a result in itself. No cloud, no cost.
+2. *Offers as candidates.* Let `fluxq satisfy` rank cloud shapes beside
+   enrolled sites: a site has a wait, an offer has a price and a start-up
+   time. Selection only; nothing is dispatched to an offer. The catalogue
+   and the matching exist in cloud-topology; fluxq would call it, as it
+   calls a scheduler.
+3. *Shape choice over the corpus.* For each harvested shape: which offers
+   can hold it as written, what is cheapest, and what changes if the same
+   totals are repacked onto fewer larger or more smaller instances. Whether
+   repacking is allowed depends on the job (one coupled program versus
+   independent tasks); the launcher each script uses is a proxy. No cloud
+   cost.
+4. *Oxide inverts the question.* On a cloud the sizes are given. On an
+   Oxide rack we choose them: which few t-shirt sizes waste the least over
+   the corpus's demand? Then run a small set of real applications on the
+   rack to check that the predicted best shape is the one that runs best.
+
+### The earlier paper, and what it leaves for this one (read 2026-12-08)
+
+"One Size Fits Most: Matching a Million HPC and Kubernetes Requests"
+(Sochat; ISC submission) is the paper this one follows. It already did, with
+matchbox and foldmatch as software units outside any scheduler:
+
+- 784,203 jobscript requests reduced to 35,160 shapes; 238 shapes cover 91%
+  of batch and 97% of Kubernetes requests.
+- Every shape matched and priced against 1,847 AWS and Google instance
+  types (matchbox, 50 microseconds for a new request); the saving from
+  dropping one constraint at a time.
+- foldmatch against Fluxion on graphs up to 566,404 vertices: same answers,
+  190x to 840x faster.
+- Agents reading and placing requests, with their cost.
+
+So "run the corpus through the matchers" and "price every shape" are done.
+What that paper names as not done, and this one can take up:
+
+1. *Inside a working scheduler.* Its stated next step is to put both
+   matchers behind fluxq and submit real jobs. That is this repository.
+2. *Capacity.* Its costs assume the cheapest instance type can be had.
+   Quota is not capacity: a request can fail and must fall back.
+3. *Unmeasured weights.* Its score takes 0.6 for running on hardware
+   threads and 0.5 for multi-node over TCP as estimates, not measurements.
+4. *Time.* It prices a request; it does not weigh price against waiting.
+5. *Repacking.* It matches a request's per-node tree as written; it does not
+   ask whether the same totals on fewer larger or more smaller instances
+   would be cheaper or faster.
+
+### Ideas discussed 2026-12-08 (not yet agreed; nothing built)
+
+- **Cloud as a site whose agent holds the user's credentials** (vsoch).
+  Register on-demand cloud capacity the way a cluster is registered: an
+  agent on a machine the user controls, with the user's own cloud
+  credentials, pulling from the control plane. Credentials stay in user
+  space and never reach the scheduler, which is the existing trust model
+  unchanged. The backend interface fits: resources are the offers it could
+  create, submit creates instances and runs the work, cancel deletes them.
+  `policy.json` would gain what a cloud needs bounded: price per hour,
+  total spend, instance families.
+- **An on-demand resource that can fail to arrive** (vsoch). Ask for
+  instances; they come after a delay, or not at all within some time; the
+  work must then return to the scheduler and go to its next choice. Too
+  expensive to study for real, so simulate. The return path exists already
+  (a site declines, the control plane re-offers).
+- **Simulation.** Run the real control plane (queue, matchers, scorer,
+  agent protocol) in virtual time against simulated sites: HPC queues with
+  a wait, and on-demand offers with a price, a start-up delay and a
+  probability of no capacity. Caveat to state in the paper: the corpus gives
+  shapes and requested walltimes, not arrival times or real run times, so
+  those must come from a model or from a trace such as the Parallel
+  Workloads Archive.
+- **Decision curves** (vsoch). How a job's placement changes as policy or
+  waiting time changes. One knob makes this a curve: what an hour of
+  waiting is worth. For each shape there is a queue wait above which paying
+  for cloud wins; sweep it over the corpus.
+- **A real packing study** (vsoch), on the Oxide rack or a cloud: the same
+  application at the same total cores on different instance shapes,
+  measuring cost and performance. It would also measure the two weights the
+  earlier paper estimated. vsoch has not programmed Oxide before.
 
 ## 10. Limitations, as of now
 

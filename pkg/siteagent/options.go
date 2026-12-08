@@ -28,6 +28,7 @@ type Options struct {
 	LongPoll        *bool              `json:"long_poll,omitempty"`
 	Wait            *string            `json:"wait,omitempty"`
 	DeclineOverWait *string            `json:"decline_over_wait,omitempty"`
+	ReturnAfter     *string            `json:"return_after,omitempty"`
 	Kubernetes      *KubernetesOptions `json:"kubernetes,omitempty"`
 }
 
@@ -77,6 +78,15 @@ const OptionsTemplate = `# Options for this site's agent: how ` + "`fluxq agent 
 # Flag: --decline-over-wait
 #decline_over_wait: 0s
 
+# Hand back work the site took that has still not started after this long in
+# the shared queue: the agent removes it from the queue and the control plane
+# places it somewhere else (it may come back here later). A duration such as
+# 30m or 2h. 0s leaves a job queued for as long as the scheduler keeps it. A
+# job that has started is never taken back, nor is work in an allocation you
+# hold.
+# Flag: --return-after
+#return_after: 0s
+
 # Only for a site enrolled with --manager kubernetes. Ignored otherwise.
 #kubernetes:
 #  # The kubeconfig file and the context in it to use. Empty is kubectl's
@@ -119,6 +129,7 @@ type Resolved struct {
 	LongPoll        bool
 	Wait            string
 	DeclineOverWait time.Duration
+	ReturnAfter     time.Duration
 	Kubernetes      KubernetesOptions
 }
 
@@ -145,6 +156,16 @@ func (o Options) resolve() (Resolved, error) {
 			return r, errors.New("decline_over_wait cannot be negative")
 		}
 		r.DeclineOverWait = d
+	}
+	if o.ReturnAfter != nil {
+		d, err := time.ParseDuration(*o.ReturnAfter)
+		if err != nil {
+			return r, fmt.Errorf("return_after: %q is not a duration such as 30m", *o.ReturnAfter)
+		}
+		if d < 0 {
+			return r, errors.New("return_after cannot be negative")
+		}
+		r.ReturnAfter = d
 	}
 	if k := o.Kubernetes; k != nil {
 		r.Kubernetes = *k
@@ -181,6 +202,7 @@ func (r Resolved) Apply(a *Agent) error {
 	}
 	a.Config.LongPoll = a.Config.LongPoll || r.LongPoll
 	a.Estimator = est
+	a.ReturnAfter = r.ReturnAfter
 	a.Decider = nil
 	if r.DeclineOverWait > 0 {
 		a.Decider = DeclineOverWait{MaxWaitS: int(r.DeclineOverWait / time.Second)}

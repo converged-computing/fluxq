@@ -882,6 +882,13 @@ func (l *Link) applyReliable(a *Agent, env protocol.Envelope) error {
 			}
 		case protocol.WorkCancelled:
 			st, note = queue.Cancelled, "cancelled at "+a.Cluster
+		case protocol.WorkReturned:
+			// The site had the job and gave it back unstarted. For the
+			// control plane that is a rejection that came late: this attempt
+			// is over and the job is placed again.
+			st, note = queue.Rejected, a.Cluster+" handed the job back unstarted"
+			w.Reason = &protocol.Reason{Code: protocol.CodeReturned, Detail: m.Detail,
+				RetryAfterS: min(max(m.RetryAfterS, 0), int(maxRetry/time.Second))}
 		default:
 			return fmt.Errorf("update: unknown state %q", clean(m.State, maxNativeLen))
 		}
@@ -1024,6 +1031,30 @@ func (l *Link) Status(work string, attempt int) (Work, error) {
 	w.UpdatedAt = now.UTC()
 	l.audit(Record{Kind: "timeout", Agent: w.Agent, Work: work, Attempt: attempt, Detail: w.Note})
 	return w, l.Store.PutWork(w)
+}
+
+// How long a site that said "not now" is left alone when it gave no time of
+// its own, and the longest it can ask to be left.
+const (
+	defaultRetry = 5 * time.Minute
+	maxRetry     = 24 * time.Hour
+)
+
+// Deferred reports whether an attempt ended with the site saying "not now"
+// (protocol.NotNow), and how long to leave the site before offering it the
+// job again. An attempt that ended any other way is not deferred.
+func (l *Link) Deferred(work string, attempt int) (time.Duration, bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	w, ok := l.Store.GetWork(work, attempt)
+	if !ok || w.State != queue.Rejected || w.Reason == nil || !protocol.NotNow(w.Reason.Code) {
+		return 0, false
+	}
+	retry := time.Duration(w.Reason.RetryAfterS) * time.Second
+	if retry <= 0 {
+		retry = defaultRetry
+	}
+	return min(retry, maxRetry), true
 }
 
 // Cancel asks the agent to stop an attempt. It is safe to repeat. An attempt

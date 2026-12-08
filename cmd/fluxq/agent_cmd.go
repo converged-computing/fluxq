@@ -223,9 +223,10 @@ func runAgent(args []string) error {
 		config := fs.String("config", "", "options file (default: agent.yaml in the agent directory, which `agent init` writes with every option explained)")
 		waitEst := fs.String("wait", "", "how the site estimates a new job's wait: fcfs | windowed (overrides the options file)")
 		declineOver := fs.Duration("decline-over-wait", 0, "turn away work that would wait in the shared queue longer than this; 0 takes all that policy allows (overrides the options file)")
+		returnAfter := fs.Duration("return-after", 0, "hand back work that has not started after this long in the shared queue, to be placed elsewhere; 0 leaves it queued (overrides the options file)")
 		_ = fs.Parse(args[1:])
 		if *dir == "" {
-			return fmt.Errorf("usage: fluxq agent run --dir D [--once] [--config FILE] [--long-poll] [--wait fcfs|windowed] [--decline-over-wait 30m]")
+			return fmt.Errorf("usage: fluxq agent run --dir D [--once] [--config FILE] [--long-poll] [--wait fcfs|windowed] [--decline-over-wait 30m] [--return-after 2h]")
 		}
 		path := *config
 		if path == "" {
@@ -247,6 +248,9 @@ func runAgent(args []string) error {
 			case "decline-over-wait":
 				text := declineOver.String()
 				opt.DeclineOverWait = &text
+			case "return-after":
+				text := returnAfter.String()
+				opt.ReturnAfter = &text
 			}
 		})
 		resolved, err := opt.Resolve()
@@ -277,6 +281,9 @@ func runAgent(args []string) error {
 		decline := "takes all that policy allows"
 		if resolved.DeclineOverWait > 0 {
 			decline = "declines work that would wait over " + resolved.DeclineOverWait.String()
+		}
+		if resolved.ReturnAfter > 0 {
+			decline += "; hands back work not started after " + resolved.ReturnAfter.String()
 		}
 		logger.Printf("scheduler %s; wait estimate %s; %s (options: %s)", backend.Name(), resolved.Wait, decline, path)
 		if *once {
@@ -423,6 +430,7 @@ func runAgent(args []string) error {
 		fmt.Printf("long_poll:          %v\n", r.LongPoll || cfg.LongPoll)
 		fmt.Printf("wait:               %s\n", r.Wait)
 		fmt.Printf("decline_over_wait:  %s\n", r.DeclineOverWait)
+		fmt.Printf("return_after:       %s\n", r.ReturnAfter)
 		if cfg.Manager == "kubernetes" {
 			k := r.Kubernetes
 			fmt.Printf("kubernetes:         namespace=%q context=%q kubeconfig=%q image=%q\n", k.Namespace, k.Context, k.Kubeconfig, k.Image)

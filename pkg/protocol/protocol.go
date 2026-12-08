@@ -241,7 +241,23 @@ const (
 	// not to take it now (its queue is too deep, say). It is the site's
 	// judgement, not a fault in the job; the work can go elsewhere.
 	CodeDeclined = "declined"
+	// CodeReturned: the site took the work and is handing it back unstarted
+	// (see WorkReturned). Like "declined" it says nothing against the job.
+	CodeReturned = "returned"
 )
+
+// NotNow reports a reason that turns work away for the time being and not for
+// good: the site is full, its queue is too deep, what the job needed did not
+// arrive. The control plane may offer the same job to the same site again
+// later. Every other reason is about the job or the site's trust in it, and
+// asking again would get the same answer.
+func NotNow(code string) bool {
+	switch code {
+	case CodeDeclined, CodeReturned, CodeOverLimit, CodeWaitTooLong:
+		return true
+	}
+	return false
+}
 
 // ---- update ----
 
@@ -252,6 +268,12 @@ const (
 	WorkCompleted = "completed"
 	WorkFailed    = "failed"
 	WorkCancelled = "cancelled"
+	// WorkReturned ends an attempt the site had accepted, without the job
+	// having started: it sat in the site's queue past the site's own limit,
+	// or what it needed never came (a cloud with no capacity for the
+	// instances). The site has removed it. The attempt is over; the job is
+	// not, and goes back to the control plane to be placed again.
+	WorkReturned = "returned"
 )
 
 type Update struct {
@@ -262,6 +284,9 @@ type Update struct {
 	Exit    *Exit     `json:"exit,omitempty"`
 	Detail  string    `json:"detail,omitempty"`
 	At      time.Time `json:"at"`
+	// RetryAfterS, with WorkReturned, suggests how long to leave this site
+	// alone before offering it the job again. 0 leaves it to the control plane.
+	RetryAfterS int `json:"retry_after_s,omitempty"`
 }
 
 type Exit struct {

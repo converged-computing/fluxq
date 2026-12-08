@@ -122,10 +122,18 @@ type entry struct {
 	Nodes       int        `json:"nodes,omitempty"`
 	SubmittedAt *time.Time `json:"submitted_at,omitempty"`
 	PredictedS  *int       `json:"predicted_s,omitempty"`
+	// QueuedAt is when a job went into the shared queue, kept for as long as
+	// it has not started, so one that waits past the site's limit can be
+	// handed back. Returning marks one the agent has removed for that reason:
+	// when the scheduler confirms it is gone it is reported as returned, not
+	// as cancelled.
+	QueuedAt  *time.Time `json:"queued_at,omitempty"`
+	Returning bool       `json:"returning,omitempty"`
 }
 
 func (e entry) over() bool {
-	return e.State == protocol.WorkCompleted || e.State == protocol.WorkFailed || e.State == protocol.WorkCancelled
+	return e.State == protocol.WorkCompleted || e.State == protocol.WorkFailed ||
+		e.State == protocol.WorkCancelled || e.State == protocol.WorkReturned
 }
 
 // used is the agent's memory of one signed statement: which work it belongs
@@ -163,6 +171,10 @@ type Agent struct {
 	// Decider is asked about each offer the site's policy allows; nil takes
 	// them all. It is consulted after policy, never in place of it.
 	Decider Decider
+	// ReturnAfter, when positive, is how long a job the agent accepted may
+	// sit unstarted in the shared queue before the agent removes it and hands
+	// it back to the control plane to be placed somewhere else.
+	ReturnAfter time.Duration
 
 	key   ed25519.PrivateKey
 	keyID string
@@ -800,7 +812,34 @@ func (a *Agent) poll() {
 			continue
 		}
 		a.refresh(e)
+		a.returnIfStuck(e)
 	}
+}
+
+// returnIfStuck takes a job out of the shared queue when it has waited there
+// past the site's limit, so it can be handed back. The scheduler is asked to
+// remove it and then asked what became of it: only a job it confirms gone is
+// reported as returned. One that started in the meantime is left to run.
+func (a *Agent) returnIfStuck(e *entry) {
+	if a.ReturnAfter <= 0 || e.Alloc != "" || e.State != protocol.WorkPending || e.QueuedAt == nil {
+		return
+	}
+	waited := a.now().Sub(*e.QueuedAt)
+	if waited <= a.ReturnAfter {
+		return
+	}
+	be := a.backendFor(e)
+	if be == nil {
+		return
+	}
+	if err := be.Cancel(e.Native); err != nil {
+		a.logf("return %s (%s): %v", workKey(e.Work, e.Attempt), e.Native, err)
+		return // asked again on the next pull
+	}
+	e.Returning = true
+	a.logf("RETURN %s (%s): not started after %s (limit %s)", workKey(e.Work, e.Attempt), e.Native,
+		waited.Round(time.Second), a.ReturnAfter)
+	a.refresh(e)
 }
 
 func (a *Agent) refresh(e *entry) {
@@ -816,11 +855,27 @@ func (a *Agent) refresh(e *entry) {
 	if st.State == e.State {
 		return
 	}
-	a.observeWait(e, st.State)
-	e.State = st.State
-	a.send(protocol.TypeUpdate, protocol.Update{Work: e.Work, Attempt: e.Attempt, State: st.State,
-		Native: e.Native, Exit: st.Exit, Detail: st.Detail, At: a.now().UTC()})
-	a.logf("work %s (%s) -> %s", workKey(e.Work, e.Attempt), e.Native, st.State)
+	up := protocol.Update{Work: e.Work, Attempt: e.Attempt, State: st.State,
+		Native: e.Native, Exit: st.Exit, Detail: st.Detail, At: a.now().UTC()}
+	switch {
+	case e.Returning && st.State == protocol.WorkCancelled:
+		// We removed it ourselves, unstarted, and the scheduler agrees.
+		up.State, up.Exit = protocol.WorkReturned, nil
+		up.Detail = fmt.Sprintf("not started within %s at this site", a.ReturnAfter)
+		up.RetryAfterS = min(max(int(a.ReturnAfter/time.Second), 60), 3600)
+	case st.State == protocol.WorkReturned:
+		// The backend gave it back itself: what the job needed never came.
+		up.Exit, up.RetryAfterS = nil, min(max(st.RetryAfterS, 0), 86400)
+	default:
+		e.Returning = false // it started, or ended some other way
+	}
+	a.observeWait(e, up.State)
+	e.State = up.State
+	if e.State != protocol.WorkPending {
+		e.QueuedAt = nil
+	}
+	a.send(protocol.TypeUpdate, up)
+	a.logf("work %s (%s) -> %s", workKey(e.Work, e.Attempt), e.Native, up.State)
 }
 
 // observeWait notes how long one of our jobs really waited, the first time
@@ -832,7 +887,7 @@ func (a *Agent) observeWait(e *entry, next string) {
 	}
 	predicted, submitted := *e.PredictedS, *e.SubmittedAt
 	e.PredictedS, e.SubmittedAt = nil, nil
-	if next == protocol.WorkCancelled {
+	if next == protocol.WorkCancelled || next == protocol.WorkReturned {
 		return // it never started; nothing was learned
 	}
 	actual := int(a.now().Sub(submitted) / time.Second)
@@ -1010,6 +1065,10 @@ func (a *Agent) offer(o protocol.Offer) {
 		return
 	}
 	e.Native, e.State = id, protocol.WorkPending
+	if into == nil {
+		at := now
+		e.QueuedAt = &at
+	}
 	if into == nil && nodes > 0 {
 		if predicted, known := waitFor(a.baseWait, nodes); known {
 			at := now

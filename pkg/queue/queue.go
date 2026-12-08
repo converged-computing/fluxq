@@ -102,6 +102,14 @@ type Job struct {
 	// Declined lists clusters this job has already been handed back from
 	// (rejected, lost, or wrong target). They are not tried again.
 	Declined []string `json:",omitempty"`
+	// NotBefore holds clusters that handed the job back for the time being
+	// (full, queue too deep, no capacity), each with the time it may be
+	// offered the job again. Unlike Declined it wears off.
+	NotBefore map[string]time.Time `json:",omitempty"`
+	// Deferrals counts those hand-backs. They are not the job's fault and do
+	// not count toward the Reschedules limit, but they are attempts: the next
+	// attempt number is Reschedules + Deferrals + 1.
+	Deferrals int `json:",omitempty"`
 	// StatementID is the id inside Signed, kept beside it so a repeated
 	// submission of the same signature can be recognized.
 	StatementID string `json:",omitempty"`
