@@ -146,13 +146,19 @@ jobs:
         with:
           go-version-file: go.mod
       # A real cluster: Kubernetes in Docker. The image the test jobs run is
-      # loaded into it first, so the tests do not depend on a registry.
+      # pulled onto the node first, with retries, so no test waits on (or
+      # fails for) a registry. It is pulled by the node itself rather than
+      # with `kind load docker-image`, which cannot import a multi-platform
+      # image from Docker's containerd image store ("content digest not found").
       - name: start a kind cluster
         run: |
           command -v kind >/dev/null || go install sigs.k8s.io/kind@v0.24.0
           kind create cluster --name fluxq --wait 180s
-          docker pull "$FLUXQ_TEST_IMAGE"
-          kind load docker-image "$FLUXQ_TEST_IMAGE" --name fluxq
+          for attempt in 1 2 3 4 5; do
+            docker exec fluxq-control-plane crictl pull "docker.io/library/$FLUXQ_TEST_IMAGE" && break
+            [ "$attempt" -lt 5 ] || { echo "could not pull $FLUXQ_TEST_IMAGE onto the node"; exit 1; }
+            echo "pull failed (attempt $attempt); retrying"; sleep $((attempt * 5))
+          done
           kubectl get nodes -o wide
       # Nothing stands in for Kubernetes here: the backend tests create real
       # Jobs, and the end-to-end script runs the real binary against the
