@@ -1057,3 +1057,88 @@ func TestRunPullsUntilStopped(t *testing.T) {
 		t.Fatal("the agent did not stop")
 	}
 }
+
+// The site can pause its agent while it is pulling, and resume it. Paused, it
+// takes nothing new; what it already has keeps running and is still reported,
+// and a cancel is still obeyed. A job that was on its way when the pause came
+// goes back to waiting for the site; it is not failed as declined.
+func TestPausedAgentTakesNoNewWork(t *testing.T) {
+	r := newRig(t)
+	r.pull()
+
+	// One job is already running at the site when the pause comes.
+	cmd, finish := gated(t)
+	running := r.submit(jobJSON(1, 60, cmd...))
+	r.m.Step()
+	r.pull()
+	native := r.inst.WaitCount(1)[0].ID
+	r.inst.WaitState(native, "RUN")
+	r.pull()
+	r.pull()
+	r.want(running, queue.Running)
+
+	// A second is offered, and the pause lands before the agent collects it.
+	caught := r.submitFor(jobJSON(1, 60, "hostname"), "hazel")
+	r.m.Step()
+	r.want(caught, queue.Offered)
+	if err := siteagent.Pause(r.dir, "maintenance"); err != nil {
+		t.Fatal(err)
+	}
+	r.advance(time.Second)
+	r.pull()
+	r.advance(time.Second)
+	r.pull()
+	r.m.Step()
+	if ok, why := r.link.Placeable("hazel"); ok || !strings.Contains(why, "paused") {
+		t.Fatalf("the control plane must know the site is paused: %v %q", ok, why)
+	}
+	j := r.want(caught, queue.Submitted)
+	if len(j.Declined) != 0 || !strings.Contains(j.Note, "paused") {
+		t.Fatalf("a job handed back by a paused site waits for it and says why: declined=%v note=%q", j.Declined, j.Note)
+	}
+	// Nothing new is sent while it is paused.
+	later := r.submit(jobJSON(1, 60, "hostname"))
+	r.m.Step()
+	r.want(later, queue.Submitted) // it queues behind the first, which says why it waits
+	if n := r.inst.Count(); n != 1 {
+		t.Fatalf("a paused agent submitted work: flux has %d jobs", n)
+	}
+
+	// The job that was already there is still reported, to its end.
+	finish()
+	if res := r.inst.WaitResult(native); res != "COMPLETED" {
+		t.Fatalf("the running job ended %s", res)
+	}
+	r.advance(time.Second)
+	r.pull()
+	r.advance(time.Second)
+	r.pull()
+	r.want(running, queue.Completed)
+
+	// Resumed, both waiting jobs go out and run.
+	if err := siteagent.Resume(r.dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := siteagent.Resume(r.dir); err != nil {
+		t.Fatalf("resuming an agent that is not paused is not an error: %v", err)
+	}
+	for i := 0; i < 4; i++ {
+		r.advance(time.Second)
+		r.pull()
+	}
+	for _, j := range r.inst.WaitCount(3) {
+		if res := r.inst.WaitResult(j.ID); res != "COMPLETED" {
+			t.Fatalf("job %s ended %s after the resume", j.ID, res)
+		}
+	}
+	for i := 0; i < 2; i++ {
+		r.advance(time.Second)
+		r.pull()
+	}
+	r.want(caught, queue.Completed)
+	r.want(later, queue.Completed)
+
+	if err := siteagent.Pause(t.TempDir(), ""); err == nil {
+		t.Error("pausing a directory that holds no agent must be an error")
+	}
+}

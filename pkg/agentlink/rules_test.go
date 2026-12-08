@@ -659,3 +659,54 @@ func TestAgentTextIsMadeSafeToPrint(t *testing.T) {
 		t.Errorf("a flux job id must survive: %q", got)
 	}
 }
+
+// A site can pause its agent. The control plane hears it in the heartbeat,
+// stops placing work there and says why; an offer that was already on its way
+// comes back marked as paused, which is not the site declining the job.
+func TestAPausedAgentIsNotOfferedWork(t *testing.T) {
+	c := &clock{time.Now()}
+	l := New(NewMemory(), Config{HeartbeatInterval: 10 * time.Second})
+	l.Now = c.now
+	hooked(l)
+	hazel := join(t, l, "hazel")
+	report(t, l, c, hazel, "hazel", 2)
+	if ok, why := l.Placeable("hazel"); !ok {
+		t.Fatalf("a reporting agent takes work: %s", why)
+	}
+	if _, err := l.Offer("hazel", "w1", 1, signedJob(t)); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := l.Sync(hazel, beat(t, c, hazel, protocol.Heartbeat{Paused: true}), 0); err != nil {
+		t.Fatal(err)
+	}
+	if ok, why := l.Placeable("hazel"); ok || !strings.Contains(why, "paused") {
+		t.Fatalf("a paused agent must not be placed on, and must say so: %v %q", ok, why)
+	}
+	if a, _ := l.Store.GetAgent(hazel); !a.Paused {
+		t.Error("the pause must be recorded with the agent")
+	}
+	reject := msg(t, protocol.TypeReject, hazel, 1, protocol.Reject{Work: "w1", Attempt: 1,
+		Reason: protocol.Reason{Code: protocol.CodePaused, Detail: "this site's agent is paused"}})
+	if _, err := l.Sync(hazel, protocol.Batch{Messages: []protocol.Envelope{reject}}, 0); err != nil {
+		t.Fatal(err)
+	}
+	w, err := l.Status("w1", 1)
+	if err != nil || w.State != queue.Rejected || !strings.HasPrefix(w.Note, queue.PausedNote) {
+		t.Fatalf("an offer handed back by a paused agent: %s %q %v", w.State, w.Note, err)
+	}
+
+	if _, err := l.Sync(hazel, beat(t, c, hazel, protocol.Heartbeat{}), 0); err != nil {
+		t.Fatal(err)
+	}
+	if ok, why := l.Placeable("hazel"); !ok {
+		t.Fatalf("a resumed agent takes work again: %s", why)
+	}
+	kinds := ""
+	for _, r := range l.Store.AuditTail(100) {
+		kinds += r.Kind + " "
+	}
+	if !strings.Contains(kinds, "paused") || !strings.Contains(kinds, "resumed") {
+		t.Errorf("pausing and resuming belong in the audit trail: %s", kinds)
+	}
+}

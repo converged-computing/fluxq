@@ -6,6 +6,7 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -58,6 +59,9 @@ func serve(args []string, done <-chan struct{}) error {
 	feasibilityKind := fs.String("feasibility", "", "engine that decides where a job could run, when it should differ from --matcher: matchbox[:quotient|twostage|exhaustive] | "+engineHelp)
 	dev := fs.Bool("dev", false, "dev/demo mode: dispatch every registered cluster through the emulator (no real backend, token, or cluster needed)")
 	_ = fs.Parse(args)
+	if err := checkAddresses(*addr, *publicURL); err != nil {
+		return err
+	}
 
 	logger := log.New(os.Stdout, "", log.Ltime)
 	ctx := context.Background()
@@ -292,6 +296,34 @@ func chooseTransform(kind string, logger *log.Logger) transform.Transformer {
 	}
 	logger.Println("transform: deterministic stub")
 	return transform.Stub{}
+}
+
+// checkAddresses refuses addresses that would start a server nobody can find.
+// An empty port is the one that bites: a unit file written with $PORT unset
+// gives `--addr :`, which listens on a port picked at random, and
+// `--public-url https://host:`, which no client's request is signed for.
+func checkAddresses(addr, publicURL string) error {
+	_, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return fmt.Errorf("--addr %q: want [host]:port: %v", addr, err)
+	}
+	if port == "" {
+		return fmt.Errorf("--addr %q has no port (was a variable empty?); want [host]:port, such as :8443", addr)
+	}
+	if publicURL == "" {
+		return nil
+	}
+	u, err := url.Parse(publicURL)
+	if err != nil {
+		return fmt.Errorf("--public-url %q: %v", publicURL, err)
+	}
+	if (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
+		return fmt.Errorf("--public-url %q: want http(s)://host[:port]", publicURL)
+	}
+	if strings.HasSuffix(u.Host, ":") {
+		return fmt.Errorf("--public-url %q has an empty port (was a variable empty?); give the port or leave the colon out", publicURL)
+	}
+	return nil
 }
 
 // hostsOf returns the host of a URL, for the self-signed certificate's names.

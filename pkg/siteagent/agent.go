@@ -73,6 +73,37 @@ func keyPath(dir string) string    { return filepath.Join(dir, "agent.key") }
 func configPath(dir string) string { return filepath.Join(dir, "config.json") }
 func PolicyPath(dir string) string { return filepath.Join(dir, "policy.json") }
 func statePath(dir string) string  { return filepath.Join(dir, "state.json") }
+func pausePath(dir string) string  { return filepath.Join(dir, "paused") }
+
+// Pause asks the agent in dir to take no new work. It is a file in the agent
+// directory, read on every pull, so it reaches an agent that is running
+// (within one heartbeat) and holds across restarts. A paused agent keeps
+// pulling: it reports on the jobs it has, obeys a cancel, and tells the
+// control plane it is paused so nothing new is offered to it.
+func Pause(dir, reason string) error {
+	if _, err := ReadConfig(dir); err != nil {
+		return err
+	}
+	reason = protocol.Clean(reason, maxLogText)
+	return os.WriteFile(pausePath(dir), []byte(reason+"\n"), 0o600)
+}
+
+// Resume lets the agent in dir take work again.
+func Resume(dir string) error {
+	if _, err := ReadConfig(dir); err != nil {
+		return err
+	}
+	if err := os.Remove(pausePath(dir)); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	return nil
+}
+
+// Paused reports whether the agent in dir has been asked to take no new work.
+func Paused(dir string) bool {
+	_, err := os.Stat(pausePath(dir))
+	return err == nil
+}
 
 // entry is one attempt the agent took on.
 type entry struct {
@@ -126,6 +157,7 @@ type Agent struct {
 	sliceJSON  []byte
 	sliceKnown string // hash the control plane said it holds
 
+	paused     bool                   // what the last heartbeat said
 	owned      map[string]*ownedAlloc // allocations held here, by name
 	ownedKnown map[string]string      // name -> graph hash the control plane holds
 }
@@ -551,7 +583,15 @@ func (t httpPull) Exchange(out protocol.Batch, wait time.Duration) (protocol.Bat
 }
 
 func (a *Agent) heartbeat() (protocol.Heartbeat, error) {
-	hb := protocol.Heartbeat{AsOf: a.now().UTC()}
+	hb := protocol.Heartbeat{AsOf: a.now().UTC(), Paused: Paused(a.Dir)}
+	if hb.Paused != a.paused {
+		a.paused = hb.Paused
+		if a.paused {
+			a.logf("PAUSED: taking no new work (jobs already here are still reported; `fluxq agent resume` to carry on)")
+		} else {
+			a.logf("RESUMED: taking work again")
+		}
+	}
 	g, err := a.Backend.Resources(a.Config.Cluster)
 	if err != nil {
 		// Keep reporting on work even when the resource query fails; the
@@ -789,6 +829,13 @@ func (a *Agent) offer(o protocol.Offer) {
 				Detail: "agent restarted during submit; a job tagged fluxq work " + key + " may exist at the site"})
 		}
 		return // otherwise already answered
+	}
+	// Paused: an offer sent before the control plane heard of it is handed
+	// back. This is read again here, not taken from the last heartbeat, so a
+	// pause takes effect on the very next offer.
+	if Paused(a.Dir) {
+		a.reject(o, protocol.Reason{Code: protocol.CodePaused, Detail: "this site's agent is paused"})
+		return
 	}
 	if len(a.st.Work) >= maxWork {
 		r := protocol.Reason{Code: protocol.CodeOverLimit, Detail: fmt.Sprintf("this agent is already tracking %d attempts", len(a.st.Work)), RetryAfterS: 300}

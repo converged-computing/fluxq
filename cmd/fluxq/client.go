@@ -74,8 +74,17 @@ func httpDo(method, url string, body any) ([]byte, int, error) {
 	return httpDoAuth(method, url, "", body)
 }
 
+// defaultServer is the control plane a client command talks to when it is
+// given no --server: $FLUXQ_SERVER, else a server on this machine.
+func defaultServer() string {
+	if env := os.Getenv("FLUXQ_SERVER"); env != "" {
+		return env
+	}
+	return "http://localhost:8080"
+}
+
 func serverFlag(fs *flag.FlagSet) *string {
-	return fs.String("server", "http://localhost:8080", "fluxq server URL")
+	return fs.String("server", defaultServer(), "fluxq server URL (default $FLUXQ_SERVER, else http://localhost:8080)")
 }
 
 // secretFlag resolves the per-cluster secret from --secret or $FLUXQ_SECRET.
@@ -86,7 +95,7 @@ func secretFlag(fs *flag.FlagSet) *string {
 // idArg resolves --server and a job id given either positionally (`job job-1`)
 // or via a flag (`job --id job-1` / `--id=job-1`).
 func idArg(args []string) (server, id string) {
-	server = "http://localhost:8080"
+	server = defaultServer()
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		switch {
@@ -116,7 +125,7 @@ func idArg(args []string) (server, id string) {
 }
 
 func serverAndArg(args []string) (server, arg string) {
-	server = "http://localhost:8080"
+	server = defaultServer()
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		switch {

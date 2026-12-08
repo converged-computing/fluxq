@@ -232,6 +232,8 @@ Every agent command, and where it is run:
 | `fluxq agent revoke --id A` | your machine | cuts an agent off; its work is planned again |
 | `FLUXQ_ENROLL_TOKEN=T fluxq agent init --dir D --principal PUB [--cluster NAME]` | the site | spends the token, makes the agent key, writes `policy.json` |
 | `fluxq agent run --dir D [--once] [--long-poll]` | the site | pulls offers, submits to Flux as you, reports back |
+| `fluxq agent pause --dir D [--reason WHY]` | the site | the running agent takes no new work from its next pull on; jobs already there keep running and are still reported, and a job that was on its way waits for the site |
+| `fluxq agent resume --dir D` | the site | the agent takes work again |
 | `fluxq agent alloc --dir D --nodes N --time 1h [--name A] [--queue Q] [--bank B]` | the site | asks the site scheduler for an allocation |
 | `fluxq agent allocs --dir D` | the site | allocations asked for and their state |
 | `fluxq agent release --dir D --name A` | the site | gives an allocation back early |

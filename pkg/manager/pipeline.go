@@ -365,7 +365,8 @@ func (m *Manager) reschedule(id, why string) {
 		return
 	}
 	j.Reschedules++
-	if j.ClusterID != "" && !contains(j.Declined, j.ClusterID) {
+	// A site that is paused has not turned the job down; it may have it back.
+	if j.ClusterID != "" && !strings.HasPrefix(why, queue.PausedNote) && !contains(j.Declined, j.ClusterID) {
 		j.Declined = append(j.Declined, j.ClusterID)
 	}
 	j.ClusterID = ""

@@ -6,6 +6,7 @@ package main
 
 import (
 	"encoding/json"
+	"flag"
 	"fmt"
 	"io"
 	"log"
@@ -273,6 +274,25 @@ func TestHardenedWalkthrough(t *testing.T) {
 		t.Error("logs stay at the site; asking for them must say so")
 	}
 
+	// The site pauses its agent, which is still pulling, and resumes it.
+	if out := must(t, runAgent, "pause", "--dir", agentDir, "--reason", "maintenance"); !strings.Contains(out, "paused") {
+		t.Errorf("agent pause:\n%s", out)
+	}
+	must(t, runAgent, "run", "--dir", agentDir, "--once")
+	if out := must(t, runAgents, S...); !strings.Contains(out, "paused at the site") {
+		t.Fatalf("agents must show the site as paused:\n%s", out)
+	}
+	if out := must(t, runAgent, "resume", "--dir", agentDir); !strings.Contains(out, "resumed") {
+		t.Errorf("agent resume:\n%s", out)
+	}
+	must(t, runAgent, "run", "--dir", agentDir, "--once")
+	if out := must(t, runAgents, S...); strings.Contains(out, "paused") {
+		t.Fatalf("agents must show the site taking work again:\n%s", out)
+	}
+	if _, err := run(t, runAgent, "pause"); err == nil {
+		t.Error("agent pause needs a directory")
+	}
+
 	// 6. An allocation made at the site joins the fleet as a cluster of its own.
 	out = must(t, runAgent, "alloc", "--dir", agentDir, "--nodes", "2", "--time", "5m")
 	batch := site.WaitCount(2)[1] // the allocation is a batch job at the site
@@ -535,11 +555,15 @@ func TestServeRefusesUnsafeFlags(t *testing.T) {
 	done := make(chan struct{})
 	close(done)
 	for name, args := range map[string][]string{
-		"hardened without TLS": {"--owner-key", key, "--addr", freeAddr(t), "--matcher", "sim"},
-		"a bad owner key":      {"--owner-key", "nobody", "--insecure-http", "--addr", freeAddr(t), "--matcher", "sim"},
-		"an unknown queue":     {"--queue", "nope", "--matcher", "sim"},
-		"an unknown matcher":   {"--matcher", "nope"},
-		"a missing fleet dir":  {"--fleet", filepath.Join(dir, "missing"), "--addr", freeAddr(t), "--matcher", "sim"},
+		"hardened without TLS":            {"--owner-key", key, "--addr", freeAddr(t), "--matcher", "sim"},
+		"a bad owner key":                 {"--owner-key", "nobody", "--insecure-http", "--addr", freeAddr(t), "--matcher", "sim"},
+		"an unknown queue":                {"--queue", "nope", "--matcher", "sim"},
+		"an unknown matcher":              {"--matcher", "nope"},
+		"an address with no port":         {"--addr", ":", "--matcher", "sim"},
+		"an address that is no address":   {"--addr", "8443", "--matcher", "sim"},
+		"a public URL with an empty port": {"--owner-key", key, "--insecure-http", "--public-url", "https://192.0.2.1:", "--addr", freeAddr(t), "--matcher", "sim"},
+		"a public URL with no host":       {"--owner-key", key, "--insecure-http", "--public-url", "control.example.org", "--addr", freeAddr(t), "--matcher", "sim"},
+		"a missing fleet dir":             {"--fleet", filepath.Join(dir, "missing"), "--addr", freeAddr(t), "--matcher", "sim"},
 	} {
 		if err := serve(args, done); err == nil {
 			t.Errorf("%s: serve must refuse to start", name)
@@ -556,4 +580,33 @@ func TestServeRefusesUnsafeFlags(t *testing.T) {
 	if got := hostsOf(""); got != nil {
 		t.Errorf("hostsOf of nothing: %v", got)
 	}
+}
+
+// Every client command finds the server the same way: --server, else
+// $FLUXQ_SERVER, else this machine.
+func TestServerDefault(t *testing.T) {
+	const env, flagged = "https://control.example.org:8443", "https://other.example.org:1"
+	servers := func(args ...string) []string {
+		fs := flag.NewFlagSet("x", flag.ContinueOnError)
+		f := serverFlag(fs)
+		if err := fs.Parse(args); err != nil {
+			t.Fatal(err)
+		}
+		a, _ := idArg(args)
+		b, _ := serverAndArg(args)
+		return []string{*f, a, b}
+	}
+	check := func(want string, args ...string) {
+		t.Helper()
+		for i, got := range servers(args...) {
+			if got != want {
+				t.Errorf("parser %d with %v: server %q, want %q", i, args, got, want)
+			}
+		}
+	}
+	t.Setenv("FLUXQ_SERVER", "")
+	check("http://localhost:8080")
+	t.Setenv("FLUXQ_SERVER", env)
+	check(env)
+	check(flagged, "--server", flagged)
 }
