@@ -1,0 +1,392 @@
+# fluxq: a pull-based control plane for work across sites that cannot be reached
+
+Working notes for a paper (IEEE conference format, eventually). This file is
+the record of the design as it is built: what exists, what was measured, what
+was decided and why, and what is still open. Each claim is marked:
+
+- **[built]** in the repository, with tests
+- **[run]** also exercised by hand on a real deployment
+- **[planned]** agreed, not built
+- **[open]** undecided
+
+Keep it current. Nothing here should be a result until it has been measured;
+section 8 lists the experiments that would produce the results.
+
+Last updated: 2026-12-08.
+
+## Abstract
+
+*To write last.* One sentence of the claim so far: a user can hold one queue
+across HPC sites and clouds that will not accept inbound connections, without
+any site trusting the service that holds the queue, because sites pull work
+that the user has signed and remain the authority on their own state.
+
+## 1. Introduction
+
+The problem, in the order the paper should make it:
+
+1. A scientist's work could run in several places: allocations at HPC centres,
+   a group cluster, a cloud account. Each has its own scheduler and queue.
+2. A meta-scheduler that pushes work to sites needs a way in, and credentials
+   for each site, held centrally. Most HPC centres allow neither: no inbound
+   connections, and no service holding a user's credentials.
+3. Sites do allow outbound requests from a login node, by a user's own
+   process.
+4. So: invert it. The site runs a small agent as the user. The agent pulls.
+   The control plane never connects to a site and never holds a site
+   credential.
+5. That raises the question the design answers: if the control plane cannot
+   be trusted with the site, what stops it running anything it likes there?
+   The user signs each job; the site checks the signature and its own limits.
+
+*Relation to the earlier fluxq paper (matching a job against a fleet's
+containment and descriptive subsystems): to be written by vsoch. This paper
+is those components built into a service that sites join.*
+
+## 2. Design principles
+
+1. **Sites pull.** Every connection is made by the site, outbound, over HTTPS.
+   **[built] [run]**
+2. **The site is the authority on its own state.** Resources, running work
+   and limits are reported by the site on each pull; the control plane keeps a
+   copy, not the truth. A control plane that loses its copy is told again.
+   **[built]** for resources and for work the control plane still has a
+   record of; **[planned]** for rebuilding a lost queue from what sites report
+   (section 7).
+3. **The control plane is not trusted with the site.** It can withhold or
+   delay a user's job. It cannot invent one, change one, or exceed the limits
+   the site's owner wrote down. **[built]**
+4. **Reserve what is ours; only ask about what is not.** Resources the user
+   holds (an allocation) are modelled exactly and reserved. A site's shared
+   queue is only checked for feasibility, because the control plane cannot see
+   the other users in it. **[built]**
+5. **Nothing is configured twice.** A site is enrolled once. Restarting the
+   control plane, the agent, or the machine under either needs no new
+   enrollment. **[built] [run]**
+
+## 3. Architecture
+
+Figure: `docs/design/fluxq-architecture.png`.
+
+**Control plane** (`fluxq serve`). One static binary. Holds the queue (river
+on SQLite, on local disk), the fleet model, the enrolled agents, and its TLS
+key. Decides which cluster a job goes to and offers it there.
+
+**Site agent** (`fluxq agent run`). Runs on a site's login node as the user,
+inside or beside a Flux instance. On each pull it sends a heartbeat (its
+resources, its limits, the state of work it holds, whether it is paused) and
+receives offers and cancellations. It submits accepted work to Flux as the
+user and reports back. Plain pull on an interval (15 s by default), or a long
+poll so an offer arrives at once. **[built] [run]**
+
+**Client** (`fluxq submit`, `jobs`, `agents`, ...). Signs requests and jobs
+with the user's key.
+
+**The backend is Flux only, today.** The agent's backend is an interface
+(resources, submit, status, cancel, allocate, release); Flux is its one
+implementation. **[built]** Other backends: **[planned]**, see section 6.
+
+## 4. Trust and authentication
+
+Three keys and a pin. No shared secret is stored on the control plane.
+
+| what | held by | proves |
+|---|---|---|
+| user key (Ed25519) | the user | requests to the control plane are the owner's; a jobspec is the user's |
+| agent key (Ed25519) | each site agent | a pull comes from that enrolled agent |
+| enrollment token | printed once, single-use, 15 minutes | this new agent was invited by the owner |
+| TLS key and its pin | the control plane; the pin by everyone else | this server is the one that was enrolled with |
+
+- **Requests.** Signed by the user key, bound to the host in the control
+  plane's `--public-url`, so a request signed for one control plane cannot be
+  replayed at another that trusts the same key. Checked before the body is
+  read. **[built]**
+- **Jobs.** The jobspec is signed at submit. The agent verifies the signature
+  against the principals in its own `policy.json` before anything reaches
+  Flux. **[built] [run]**
+- **Site policy.** `policy.json`, written at the site by the account's owner,
+  never fetched: the principals whose jobs will run; limits per job (nodes,
+  walltime, cores and GPUs per node) and on jobs active at once; the queues
+  and banks a job may name. The agent refuses anything outside it. **[built]**
+- **Transport.** TLS with a self-signed key, trusted by the pin of its public
+  key, carried to the agent inside the enrollment token. No certificate
+  authority. **[built] [run]**
+- **Identity is not location.** The control plane's address can change
+  without re-enrolling anything: trust rests on the pin and the keys.
+  **[built]**; moving address is still three manual steps, see
+  `docs/google-cloud.md`.
+- **Hostile input.** Jobspecs are parsed strictly (duplicate or case-folded
+  keys, excessive depth and trailing documents are refused). Both sides bound
+  what the other may send (batch sizes, outbox, work held, sequence jumps),
+  and text a site reports is cleaned before it is shown. **[built]**
+- **Revocation.** The owner cuts off an agent's key; its cluster leaves the
+  fleet and its work is planned again. **[built]**
+
+**Threat model, to state precisely in the paper [open]:** what a compromised
+control plane can do (withhold, delay, replay an already-signed job within
+its validity, lie to the user about state) and cannot do (run unsigned work,
+exceed site policy, obtain site credentials); what a compromised agent can do
+(lie about its resources and its jobs' results) and cannot (act for another
+site, read another user's work).
+
+## 5. Modelling a cluster
+
+Unchanged from the earlier fluxq work: a cluster is a set of named subsystem
+graphs in JGF. One is `containment`. Each is either *countable* (allocated
+from) or *descriptive* (satisfy-only).
+
+What is new is where the graphs come from and which kind they are:
+
+- Enrolling an agent registers an empty cluster.
+- The agent reports containment, built from `flux resource R`, on each pull;
+  the control plane replaces its copy when the hash changes. A site that
+  grows, shrinks or drains is seen on the next pull. **[built] [run]**
+- **A shared site's containment is descriptive.** The matcher asks whether a
+  job could fit, and never reserves. **[built]**
+- **An owned site, or an allocation, is countable.** An allocation made with
+  `fluxq agent alloc` is a cluster of its own, linked to its site, reserved
+  from exactly, and known to be full without asking. **[built]**
+- **Descriptive subsystems (software, architecture, network) are not
+  reported by agents yet.** An agent cluster matches on resources alone.
+  Decision: the site should describe these itself through its agent, signed
+  like its resources, not have them attached centrally. **[planned]**, after
+  the hardening experiments.
+
+## 6. Selection and placement
+
+Two questions, each given to an engine through one interface:
+
+| question | flag | engines |
+|---|---|---|
+| where could this job run, across everything reachable | `--feasibility` | matchbox, or any below |
+| which exact resources, on clusters that are owned | `--matcher` | Fluxion (flux-sched 0.58.0), foldmatch, sim (a test double) |
+
+Every engine and pairing runs one conformance suite, including agreement with
+each other and with Fluxion. **[built]** The pairing matchbox + foldmatch is
+tested against real Flux instances for owned allocations; it has not yet been
+run on the cloud deployment, which used sim. **[planned]** as experiment E1.
+
+**Ranking today [built]:** matched subsystems first, then best fit on
+containment, a small bonus for free-now, and a larger one for owned resources
+that are free now (an allocation already held beats a queue someone else
+runs).
+
+**Wait time [built], on branch `wait-aware-selection`.** Decision
+(2026-12-08): the control plane does not try to control a site's queue. The
+site describes its queue; the control plane only chooses where to submit.
+
+- *The signal.* On each pull the agent reads the site's queue for every user
+  (`flux jobs -A`, and node counts from `flux resource list`) and reports the
+  estimated wait for a new job of 1, 2, 4, ... and all nodes
+  (`Heartbeat.ETABuckets`). The control plane reads the estimate for the
+  smallest reported size at least as large as the job. Allocations report
+  none: they are accounted for exactly.
+- *The estimate.* The agent plays the queue forward first come, first served,
+  on whole nodes, taking each job's time limit as its run time (an hour for a
+  job with no limit). It is conservative by construction: backfill and early
+  finishes make the real wait shorter, rarely longer. It needs only the job
+  list, so it is the same for any scheduler. Flux's own start estimates
+  (`annotations.sched.t_estimate`, present under sched-simple, and under
+  Fluxion only for jobs it has reserved) are not used; comparing against them
+  is a possible experiment.
+- *The score.* A penalty of `3 * w / (w + 600 s)`: nothing for no wait, 1.5
+  at ten minutes, at most 3. So a long queue outweighs fit and the free-now
+  bonus together (1.5), a few seconds does not, and no wait outweighs a
+  matched subsystem (10). An owned allocation free now (+2) still comes
+  first. A site that gives no estimate is not penalised. The two constants
+  are a first guess and should be justified or swept in E4.
+- *Checked* with two real four-node Flux instances, one loaded directly with
+  jobs that are not ours: the idle one ranks first without a tie, four jobs in
+  a row go there, and the loaded site's wait returns to zero when its queue
+  clears. Also through the real binary in the end-to-end script.
+
+Known gaps **[open]**:
+
+1. *Staleness.* The estimate is as old as the last pull (15 s by default).
+   Jobs the control plane offers between two reports are all ranked on the
+   same numbers, so a burst can pile onto the site that looked idle. It
+   corrects on the next report. Counting our own not-yet-reported offers
+   would close most of it.
+2. *Queues.* One estimate per site, across all its queues. A site whose
+   queues have separate nodes or limits needs one per queue; the protocol
+   field (`Partition`) exists.
+3. *Whole nodes.* A job asking for cores is counted as the nodes those cores
+   need, and a node is "free" as the scheduler lists it. Sites that pack
+   several jobs on a node are estimated pessimistically.
+4. *A second chance.* A job pending at a site well past its estimate, while
+   another site could start it, could be withdrawn and offered again. Cancel
+   and re-plan exist (for a lost agent); this would be a new trigger. Not
+   built; measure whether it is needed first.
+5. *Cost on the site.* Three extra `flux` commands per pull.
+
+## 7. Operation and failure
+
+- **Durable queue.** With `--queue sqlite` jobs and enrolled agents survive a
+  restart of the control plane. **[built] [run]**
+- **Agents wait.** While the control plane is down an agent retries; jobs
+  already at the site keep running; when it answers, the agent reports them.
+  The end-to-end test restarts the control plane mid-run. **[built]**
+- **Silence.** An agent quiet for 3 heartbeats is offline (not offered work);
+  for 8, its jobs are planned again and cancelled at the site if it returns.
+  **[built]**
+- **Pause.** `fluxq agent pause` at the site: no new work from the next pull;
+  running jobs continue and are reported; a job on its way waits and is not
+  counted as declined. **[built]**
+- **Losing the control plane's database. [planned]** Today nothing rebuilds
+  the queue. But each agent holds the work it was given, with the user's
+  signature on every job, so the sites together hold the truth about running
+  work. The control plane should re-adopt what agents report, as it already
+  re-learns their resources. Open: jobs that were queued and not yet offered
+  exist nowhere else and are lost; whether the client should keep a record.
+
+## 8. Experiments
+
+Deployment used so far **[run]**: control plane on one Google Cloud VM
+(e2-small, Debian 12, static binary, systemd, reserved address, sqlite, TLS
+auto); one site, a four-node Flux test instance in a container on a laptop;
+client on the laptop. A signed job was submitted, offered, pulled, checked
+against policy, run by Flux, and reported complete. Steps: `docs/google-cloud.md`.
+
+Planned, in order:
+
+- **E1. Real selection.** Switch the control plane to matchbox + foldmatch;
+  enroll a second site of a different size; check ranking and placement.
+- **E2. Owned allocation.** `agent alloc` on one site; jobs go there first,
+  fill it exactly, spill to the shared site.
+- **E3. Failure on a real network.** Stop the VM mid-job; kill an agent
+  mid-job; pause with work queued; let an allocation expire with jobs in it.
+- **E4. Wait-aware selection.** The mechanism is built and tested (section
+  6). Still to measure: time to start against random choice across a
+  workload; how far the conservative estimate is from the real wait under
+  backfill; sensitivity to the two score constants and to the pull interval
+  (the staleness gap).
+- **E5. A real site.** An agent on a login node at an HPC centre. Untested
+  there: `--bank` (needs flux-accounting), real queue names, a real firewall.
+
+Measurements the paper will want **[open]**: time from submit to offer to
+start, against pull interval and long poll; control-plane cost per agent and
+per pull; behaviour with many agents; time to recover after each failure.
+
+## 8a. The site agent's backends and its decisions
+
+Two things an agent has that are easy to confuse, and a third that is not an
+agent of this kind at all. Terms fixed 2026-12-08:
+
+- **Site agent** (cluster agent): runs at a site as the user, pulls work.
+  Everything in sections 3 to 7.
+- **Backend:** how a site agent reaches that site's scheduler.
+- **Service agent:** a service of the control plane, launched by it for a
+  scoped piece of work (section 9). Not a site agent, and not what this
+  section is about.
+
+### Backends [built: Flux; planned: Slurm, Kubernetes]
+
+The agent reaches the scheduler through one interface: resources, submit,
+status, cancel, and optionally allocate/release and queue. Decision
+(2026-12-08): a backend drives the scheduler's own executable as a
+subprocess, with an argument vector and never a shell string. No SDKs or
+language bindings for now. Why: the agent stays one static binary that runs
+on any login node; the cost (a fork per call, parsing output, polling rather
+than events) is accepted until an experiment shows it matters.
+
+- **Slurm [planned, soon].** The same interface over `sinfo`/`scontrol`
+  (resources), `sbatch` (submit), `squeue`/`sacct` (status), `scancel`,
+  a held job for an allocation, and `squeue` for the queue. Partitions map
+  to queues and accounts to banks. Slurm reports its own start estimates,
+  which should replace the first-come-first-served estimate there. The hard
+  part is rendering a Flux jobspec as a batch script. Must be tested against
+  a real Slurm, as Flux is.
+- **Kubernetes [planned].** Two cases: a persistent cluster that is enrolled
+  like any site, and an ephemeral one that is provisioned for work and then
+  removed (which meets provisioning, section 9). Open: what "resources",
+  "queue" and "wait" mean for a cluster that can grow.
+
+### Decisions the agent makes, and functions it may call [open; not built]
+
+Today every decision the agent makes is a fixed rule: accept an offer if it
+is signed by a listed principal and inside `policy.json`; estimate wait by
+playing the queue forward. The idea (vsoch, 2026-12-08): the agent should be
+able to *reason* about a decision and call functions we provide to carry it
+out, in the manner of MCP tools. Examples: a model that estimates wait better
+than the simple rule; deciding whether to accept an offer now, and then
+calling the function that accepts and submits it.
+
+What this is and is not:
+
+- The agent calls **functions we provide**, each a typed operation on the
+  backend or on its own state (read the queue, estimate wait, accept and
+  submit this offer, decline it with a reason, ask for an allocation). It
+  does not compose commands or run subprocesses of its own choosing.
+- It is the *site's* agent deciding about the *site's* part: whether, when
+  and how to take work it has been offered.
+
+Design questions to settle before building:
+
+1. *Where the guard sits.* Signature and `policy.json` checks should stay
+   outside whatever reasons, and inside the functions: "accept and submit"
+   refuses unsigned or out-of-policy work whoever calls it. Reasoning can
+   then narrow what the site does (decline, defer, choose among allowed
+   options) but cannot widen it.
+2. *Which decisions are open to it.* Candidates: the wait estimate; accept,
+   defer or decline an offer; when to ask for or release an allocation;
+   which queue or bank to use among those allowed.
+3. *Determinism and audit.* Each decision and the functions it called should
+   be recorded, so a placement can be explained afterwards.
+4. *The default.* The fixed rules remain the behaviour when nothing else is
+   configured, and the fallback when a decider fails or times out.
+
+## 9. Next: services and provisioning
+
+**A service [planned; design open].** Definition agreed 2026-12-08: a cloud
+service or instance, launched by the control plane, to do one scoped piece of
+work. Analogous to a site agent, but created on demand rather than enrolled
+by a person.
+
+**Provisioning.** The first service: for a job, either assign it to an
+enrolled cluster or create a cloud cluster for it, one-off, within a policy
+the user wrote saying what they may create. Thoughts so far:
+
+- The user's creation policy is the site's `policy.json` moved to the cloud
+  side: limits written by the owner, enforced by the thing that holds the
+  credentials. Cloud credentials stay out of the control plane.
+- One selection path: the provisioner appears as a site advertising what it
+  could create, with a cost and a start-up time, so it is ranked against real
+  clusters. Start-up time is the same quantity as queue wait (section 6).
+- How the new cluster joins **[open]**: the provisioner runs the job and
+  reports back (simplest for a one-off), or the new cluster enrolls as an
+  agent of its own, which needs enrollment tokens minted without a person
+  present, and so an answer to who may mint them.
+- Who launches a service, and with what authority, when the control plane is
+  by principle not trusted with credentials **[open]**. This is the design
+  question for the service interface.
+
+A "topology agent" was also mentioned as a candidate service; not yet
+described here.
+
+## 10. Limitations, as of now
+
+- One backend (Flux). One user (the owner key) per control plane.
+- Agent clusters carry containment only; no software or other descriptive
+  subsystems.
+- The wait estimate is per site, not per queue, and as stale as the last pull.
+- A lost control-plane database loses the queue.
+- The base image follows a rolling flux-core tag (`bookworm`); flux-sched is
+  pinned.
+- Moving the control plane's address is manual at each site.
+
+## Decision log
+
+| date | decision | why |
+|---|---|---|
+| 2026-12 | Sites pull; the control plane never connects in | sites allow outbound only, and will not have credentials held for them |
+| 2026-12 | Jobs are signed by the user and checked at the site | the control plane need not be trusted with the site |
+| 2026-12 | Shared sites are satisfy-only; allocations are reserved | we cannot see other users' work in a shared queue |
+| 2026-12 | Trust by key pin, not address or CA | restart and move without re-enrolling |
+| 2026-12 | Tests use real Flux instances, never a stand-in | a fake scheduler tests the fake |
+| 2026-12-08 | Pause is the site's decision, made at the site | the site owns its state |
+| 2026-12-08 | Do not control a site's queue; choose where to submit by reported wait | we cannot hold a place in a queue we do not run |
+| 2026-12-08 | The site computes its own wait estimate; first come first served on time limits | only the site sees every user's jobs; a conservative, scheduler-independent estimate before a clever one |
+| 2026-12-08 | Backends drive the scheduler's executable as a subprocess; no SDKs for now | one static binary on any login node |
+| 2026-12-08 | A site agent that reasons calls functions we provide; service agents are a separate thing | keep the site's decisions and the control plane's services apart |
+| 2026-12-08 | Descriptive subsystems will be reported by the site's agent | same authority as its resources; deferred until after hardening |
+| 2026-12-08 | The control plane should rebuild job state from what sites report | sites already hold signed work; same idea as re-reporting resources |
