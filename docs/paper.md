@@ -279,7 +279,7 @@ agent of this kind at all. Terms fixed 2026-12-08:
   scoped piece of work (section 9). Not a site agent, and not what this
   section is about.
 
-### Backends [built: Flux, Slurm (untested on real Slurm); planned: Kubernetes]
+### Backends [built: Flux, Kubernetes, Slurm (untested on real Slurm)]
 
 The agent reaches the scheduler through one interface: resources, submit,
 status, cancel, and optionally allocate/release and queue. Decision
@@ -299,11 +299,26 @@ than events) is accepted until an experiment shows it matters.
   which should replace the first-come-first-served estimate there. The hard
   part is rendering a Flux jobspec as a batch script. Must be tested against
   a real Slurm, as Flux is.
-- **Kubernetes [planned].** To be tested in CI with kind (Kubernetes in
-  Docker). Two cases: a persistent cluster that is enrolled
-  like any site, and an ephemeral one that is provisioned for work and then
-  removed (which meets provisioning, section 9). Open: what "resources",
-  "queue" and "wait" mean for a cluster that can grow.
+- **Kubernetes [built; tested against a real cluster in CI with kind].**
+  Driven through `kubectl`. A persistent cluster is enrolled like any site.
+  A jobspec of one node and one task becomes one `batch/v1` Job: one pod,
+  one container running the command directly, cores and GPUs as requests and
+  limits, the time limit as the Job's deadline, the image from the jobspec
+  or the site's default. The manifest is built as data, not text. Decision:
+  a jobspec for several nodes or tasks is refused rather than run as
+  independent copies; running one parallel program needs an operator (the
+  Flux Operator), not built. Not built: a wait estimate (so a Kubernetes
+  site looks like no wait beside a busy HPC site, which is a bias to
+  measure), allocations, and the ephemeral case, a cluster provisioned for
+  work and then removed, which belongs with provisioning (section 9). Open:
+  what "resources", "queue" and "wait" mean for a cluster that can grow.
+
+**The agent's options [built].** How an agent runs is a file beside its key
+(`agent.yaml`), written at enrollment with every option commented out at its
+default, so the choices are recorded at the site and the command to start it
+never changes. It is deliberately not the policy: policy says what may run,
+options say how the agent goes about it, and nothing in the options can
+widen the policy.
 
 ### Decisions the agent makes, and functions it may call [first step built]
 
@@ -421,5 +436,7 @@ described here.
 | 2026-12-08 | A site agent that reasons calls functions we provide; service agents are a separate thing | keep the site's decisions and the control plane's services apart |
 | 2026-12-08 | Policy is the first thing an offer meets; a decider comes after and can only say "not now" | reject cheaply; reasoning may narrow what a site does, never widen it |
 | 2026-12-08 | Slurm backend is built against canned output until a real cluster is available | no Slurm in development or CI yet; marked untested in the code |
+| 2026-12-08 | A Kubernetes site refuses a job of several nodes or tasks | on HPC that is one parallel program; as pods it would silently become independent copies |
+| 2026-12-08 | How an agent runs is an options file beside its key, separate from policy | choices are written down at the site; options can never widen policy |
 | 2026-12-08 | Descriptive subsystems will be reported by the site's agent | same authority as its resources; deferred until after hardening |
 | 2026-12-08 | The control plane should rebuild job state from what sites report | sites already hold signed work; same idea as re-reporting resources |
