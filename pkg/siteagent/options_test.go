@@ -128,3 +128,20 @@ func TestOptionsAreReadStrictly(t *testing.T) {
 		}
 	}
 }
+
+// docs/agent.md shows the template a user will find in their agent's
+// directory. It must be the template, to the letter.
+func TestTheDocumentedTemplateIsTheTemplate(t *testing.T) {
+	doc, err := os.ReadFile(filepath.Join("..", "..", "docs", "agent.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(doc), "```yaml\n"+OptionsTemplate+"```") {
+		t.Error("docs/agent.md does not show OptionsTemplate exactly; copy the template into it again")
+	}
+	for _, m := range Managers {
+		if !strings.Contains(string(doc), "| `"+m+"` |") {
+			t.Errorf("docs/agent.md does not say where to start an agent for %s", m)
+		}
+	}
+}

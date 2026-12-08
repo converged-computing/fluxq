@@ -189,6 +189,9 @@ unset FLUXQ_ENROLL_TOKEN
 ./bin/fluxq agent run --dir /tmp/laptop-agent      # stays in the foreground; Ctrl-C stops it
 ```
 
+How the agent runs is set in `/tmp/laptop-agent/agent.yaml`, which `agent init`
+wrote with every option commented out; see [agent.md](agent.md).
+
 The token carries the control plane's URL and TLS pin, so the agent needs
 neither `FLUXQ_SERVER` nor `FLUXQ_PIN`.
 
