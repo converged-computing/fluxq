@@ -368,8 +368,9 @@ Limits of what is built, and what is open:
 - Observations come only from the agent's own jobs, so a site that receives
   little of our work learns slowly. Other users' jobs could be observed from
   the queue too.
-- A job declined by every site that could run it fails; it is not held and
-  retried. "Not now" probably deserves a retry after the suggested time.
+- "Not now" is retried (section 8b): the site is left alone for the time it
+  asked and the job is placed again. Until 2026-12-08 a job declined by
+  every site failed.
 - **Not built: the model, and the MCP shape.** There is no reasoning model
   behind any function yet, and the functions are Go interfaces, not tools a
   model can list and call. Next: a registry that describes each function
@@ -541,9 +542,135 @@ What that paper names as not done, and this one can take up:
   measuring cost and performance. It would also measure the two weights the
   earlier paper estimated. vsoch has not programmed Oxide before.
 
+## 8b. Work that comes back, and the simulator [built 2026-12-08]
+
+### "Not now" and handing work back [built, tested on real Flux]
+
+Two things a site can say that are not a verdict on the job:
+
+- *Not now*, when it is offered work: its queue is too deep
+  (`decline_over_wait`), it is at its job limit (`over_limit`).
+- *Returned*, after it took the work: the job never started. Either the
+  agent's own limit passed (`return_after`: the agent cancels the job in the
+  site's queue, and reports it returned only once the scheduler confirms it
+  gone, so a job that started in the meantime is left to run), or the backend
+  says so itself (an on-demand backend whose instances never came).
+
+Protocol: update state `returned`, reason code `returned`, and
+`protocol.NotNow(code)` naming the codes that mean "for the time being"
+(declined, returned, over_limit, wait_too_long). Everything else (policy,
+untrusted, unsupported) is a refusal and the site is struck off for that job
+as before.
+
+Control plane: a job keeps `NotBefore[cluster]` (when that cluster may be
+offered it again; the site's suggestion, else 5 minutes, at most 24 hours)
+and a count `Deferrals`. A deferred job goes to the next best site; when
+every site that could run it has said not now, it waits and the first of
+them is asked again when its time is up. Details that matter:
+
+- Deferrals do not count against the three reschedules a job is allowed
+  (those are for faults), but are bounded on their own (64) so two sites
+  cannot pass a job between them for ever.
+- Each offer is a new attempt (number = reschedules + deferrals + 1). An
+  attempt a site *returned* was submitted there, so it spends one of the
+  signature's attempts at that site (default 4); a *decline* does not.
+- A job waiting on a not-now does not block the queue behind it, even under
+  strict first come, first served. Otherwise one site saying "not now" to
+  one job could stall every other job.
+- Tested with a real Flux instance whose queue is stopped: the agent takes
+  the job, removes it after its limit, Flux shows it cancelled, the control
+  plane waits out the site's time and offers it again, and it runs.
+
+### The simulator [built; first numbers run]
+
+`fluxq simulate --scenario FILE` (`pkg/simulate`, `docs/simulate.md`). Real:
+manager, queue, match engine, scorer, agent link, protocol messages, and
+one real site agent per site (enrolled with a token, own key, own
+`policy.json`, signature and policy checks, wait estimator, options). Made
+up: the sites behind the agents, the work, and time.
+
+- **Queue site.** One partition, whole nodes, first come first served with
+  EASY backfill (or plain FCFS), other users' jobs arriving as a Poisson
+  stream. Jobs end at their run time, not their limit.
+- **On-demand site.** Per-job instance requests up to a quota; start-up
+  delay (0.75 to 1.5 times the stated one); price per node-hour charged from
+  instances up to job end; probability `capacity` that a request is met,
+  and outage windows when none is; after `give_up_after` the job is returned.
+- **Work.** Poisson arrivals, exponential run times, limit = run time x a
+  factor; or a Standard Workload Format trace (real arrivals, run times and
+  limits). The run time rides in the jobspec (`attributes.user.sim_runtime_s`).
+- **Clock.** One heartbeat per step; jumps ahead when none of our jobs is
+  anywhere. Agents and link exchange batches by function call (HTTPS and
+  request signatures are not exercised; enrollment does use the API).
+- **Repeatable.** Same scenario and seed give byte-identical output, across
+  processes. Getting there found two real ordering bugs (jobs submitted at
+  the same instant came back in map order; a ranking's recorded shuffle
+  seed did not replay because the starting order was not fixed).
+- Speed: 253 jobs, 13.6 simulated hours, two sites: 2.5 s.
+
+State clearly in the paper: the simulator shows how fluxq behaves given
+sites that behave as stated. It measures nothing about real performance,
+real queues or real clouds, and the control plane is not told the price.
+
+### First numbers from it [run 2026-12-08; simulation]
+
+`examples/simulate/hpc-and-cloud.yaml` without its outage: a 64-node
+cluster with other users' jobs, a cloud with a quota of 128 at 1.50 a
+node-hour and 90 s start-up, about 253 of our jobs over 12 hours. Cloud
+capacity swept, three seeds each (the range over seeds is given):
+
+| chance a request is met | mean wait | median wait | handed back | ran on cloud | cost |
+|---|---|---|---|---|---|
+| 1.00 | 2.2 to 2.3 min | 2.3 to 2.4 min | 0 | 211 to 235 | 377 to 485 |
+| 0.75 | 8 to 12 min | 2.5 to 2.6 min | 50 to 60 | 175 to 182 | 295 to 390 |
+| 0.50 | 18 to 30 min | 3 to 12 min | 104 to 130 | 115 to 121 | 201 to 212 |
+| 0.25 | 42 to 52 min | 19 to 25 min | 171 to 185 | 54 to 60 | 114 to 158 |
+| 0.00 | 74 to 110 min | 43 to 72 min | 225 to 245 | 0 | 0 |
+
+Every job completed in every run. Two things these show:
+
+1. **The control plane does not learn across jobs.** With no capacity at
+   all, 225 to 245 of about 253 jobs were still each sent to the cloud
+   first, and each lost the ten minutes the site waits before giving up.
+   "Not now" is remembered per job; the next job knows nothing of it. The
+   site's reported wait stays near zero because the estimate is built from
+   jobs that started, and a returned job never started. **[open]** The site
+   should say something about itself, not only about the job. Candidates:
+   count recent returns in its wait estimate; decline offers for a while
+   after returns (a decider that backs off); or pause itself. All three are
+   the site's decision and fit the existing functions.
+2. **Without a price the choice is by wait alone**, so the cloud takes
+   nearly everything whenever the cluster has any queue at all. With equal
+   waits the default score's fit term picks whichever site has fewer spare
+   nodes, which between a cluster and a cloud quota is arbitrary. This is
+   the case for step 4 below.
+
+### Plan agreed 2026-12-08 (vsoch: "I agree with your steps and order")
+
+1. Merge the wait-aware PR. **[done]**
+2. Simulator with on-demand sites and capacity failure, plus hand-back and
+   retry. **[built, this section]**
+3. A cloud-as-site backend: the agent on the user's machine with the user's
+   credentials; resources are the offers it could create, submit creates
+   instances and runs the work, cancel deletes them; `policy.json` bounds
+   price, spend and instance families. Developed against the simulator.
+4. Price reported by the site and a "value of an hour of waiting" knob in
+   the scorer; sweep it over the job-shape corpus for decision curves.
+5. A real packing study: the same application at the same total cores on
+   different instance shapes, measuring provisioning time, cost and a small
+   performance signal. **Changed 2026-12-08 (vsoch):** on AWS, which is
+   easier for vsoch than the Oxide rack, with a small Google Cloud arm
+   (less funding there; e2 instance types suggested). Jobs kept short so
+   that what is measured is mostly provisioning, and how one small
+   performance measure moves with instance size. Having both clouds makes
+   the study stronger.
+
 ## 10. Limitations, as of now
 
-- One backend (Flux). One user (the owner key) per control plane.
+- Three backends (Flux, Kubernetes for single-pod jobs, Slurm not yet run on a
+  real cluster). One user (the owner key) per control plane.
+- "Not now" is remembered per job, not per site: the next job is still sent
+  to a site that just handed one back (section 8b).
 - Agent clusters carry containment only; no software or other descriptive
   subsystems.
 - The wait estimate is per site, not per queue, and as stale as the last pull.
@@ -572,3 +699,8 @@ What that paper names as not done, and this one can take up:
 | 2026-12-08 | How an agent runs is an options file beside its key, separate from policy | choices are written down at the site; options can never widen policy |
 | 2026-12-08 | Descriptive subsystems will be reported by the site's agent | same authority as its resources; deferred until after hardening |
 | 2026-12-08 | The control plane should rebuild job state from what sites report | sites already hold signed work; same idea as re-reporting resources |
+| 2026-12-08 | "Not now" from a site is retried after the time it gives; only a refusal strikes the site off | a full queue or a cloud without capacity says nothing against the job |
+| 2026-12-08 | A site may hand back work it took that has not started (`return_after`, or the backend itself) | capacity that never arrives must not hold a job for ever; the work returns to the scheduler |
+| 2026-12-08 | A job waiting on a not-now does not block the queue behind it | one site's "not now" to one job must not stall every other |
+| 2026-12-08 | Experiments at scale run in a simulator that uses the real control plane and agents; it is never used as a test | repeatable and free, without testing against a stand-in |
+| 2026-12-08 | The packing study runs on AWS with a small Google Cloud arm, not Oxide first | vsoch's access and funding; two clouds strengthen it |

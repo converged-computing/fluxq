@@ -58,6 +58,9 @@ identity and site agents (hardened mode: serve --owner-key):
   fluxq agent release --dir D --name A                # on the site: give one back early
   fluxq agent revoke --id A                           # from your machine: cut an agent off
 
+experiments (no server, no scheduler: the real control plane and agents against made-up sites):
+  fluxq simulate --scenario FILE [--out DIR] [--seed N] [--json]   # see examples/simulate and docs/simulate.md
+
 Client commands accept --server (default http://localhost:8080) and read
 $FLUXQ_KEY (your private key), $FLUXQ_PIN or $FLUXQ_CACERT (server TLS).
 `)
@@ -98,6 +101,8 @@ func main() {
 		err = runAgents(os.Args[2:])
 	case "agent":
 		err = runAgent(os.Args[2:])
+	case "simulate":
+		err = runSimulate(os.Args[2:])
 	case "-h", "--help", "help":
 		usage()
 		return

@@ -405,8 +405,10 @@ would outlive the allocation is not started in it, and when the allocation ends
 it leaves the fleet and any job still inside is planned again. A job signed for
 the site (`--site hazel`) may run in the site's allocations too.
 
-The agent may decline an offer (`policy`, `over_limit`, `untrusted`, ...). A job
-declined by every site it was signed for fails with the last reason.
+The agent may decline an offer (`policy`, `over_limit`, `untrusted`, ...). A
+site that only says "not now" (it is full, its queue is too deep) is left
+alone for a while and asked again; a job fails when every site it could run
+at has refused it for a reason that will not change, and says the last one.
 
 **A site that stops pulling is offline.** The control plane only knows what
 an agent last told it. When an agent misses three heartbeats (`serve
@@ -501,6 +503,23 @@ job waits and the first of them is asked again when its time is up. `fluxq
 job ID` says which site that is and when. A job fails only when every site
 that could run it has refused it for a reason that will not change: it is
 outside the site's policy, or the site does not trust the signature.
+
+### Simulating a fleet
+
+`fluxq simulate` runs the real control plane and real site agents against
+sites that are made up, on a clock moved by hand: a cluster with a queue
+that other people use, a cloud that makes nodes on demand and does not
+always have them. A day of work takes seconds, costs nothing, and comes out
+the same for the same seed. It needs no server and no scheduler.
+
+```sh
+fluxq simulate --scenario examples/simulate/hpc-and-cloud.yaml --out results/
+```
+
+It is for experiments (what happens to work when a cloud has no capacity,
+how placement follows a site's queue), not a substitute for the tests,
+which run real schedulers. [docs/simulate.md](docs/simulate.md) says what in
+it is real, what is not, and what every key of a scenario means.
 
 ### Choosing the match engines
 

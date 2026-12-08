@@ -28,6 +28,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/converged-computing/fluxq/pkg/graph"
 	"github.com/converged-computing/fluxq/pkg/identity"
 	"github.com/converged-computing/fluxq/pkg/protocol"
 )
@@ -182,7 +183,8 @@ type Agent struct {
 
 	sliceHash  string // hash of our current graph
 	sliceJSON  []byte
-	sliceKnown string // hash the control plane said it holds
+	sliceGraph *graph.JGF // the graph that hash is of, as the backend returned it
+	sliceKnown string     // hash the control plane said it holds
 
 	baseWait []protocol.ETABucket // the last FCFS estimate, before any correction
 	sentWait []protocol.ETABucket // the last estimate reported
@@ -632,13 +634,15 @@ func (a *Agent) heartbeat() (protocol.Heartbeat, error) {
 		// Keep reporting on work even when the resource query fails; the
 		// control plane keeps the last graph it had.
 		a.logf("resources: %v", err)
-	} else {
+	} else if g != a.sliceGraph || a.sliceHash == "" {
+		// (A backend that hands back the very graph it gave last time has
+		// nothing new to say, and is not encoded and hashed again.)
 		blob, err := json.Marshal(g)
 		if err != nil {
 			return hb, err
 		}
 		sum := sha256.Sum256(blob)
-		a.sliceHash, a.sliceJSON = hex.EncodeToString(sum[:]), blob
+		a.sliceHash, a.sliceJSON, a.sliceGraph = hex.EncodeToString(sum[:]), blob, g
 	}
 	hb.Slice = protocol.Slice{Format: "jgf", Hash: a.sliceHash}
 	if a.sliceHash != "" && a.sliceHash != a.sliceKnown {

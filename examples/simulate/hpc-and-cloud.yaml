@@ -1,0 +1,54 @@
+# One busy HPC cluster and one cloud that does not always have capacity.
+#
+#   fluxq simulate --scenario examples/simulate/hpc-and-cloud.yaml
+#
+# The control plane, the agents and everything between them are the real
+# code. The two sites behind the agents, and the work, are made up here.
+
+# The same seed gives the same result, to the byte.
+seed: 1
+# Work arrives for this long; the run then goes on until it has all finished.
+duration: 12h
+# The agents' heartbeat interval, and the step of the clock.
+tick: 30s
+
+sites:
+  # A cluster with a batch queue that other people use too.
+  - name: hpc
+    kind: queue
+    nodes: 64
+    cores_per_node: 32
+    # Other users' jobs: one every 5 minutes on average, 45 minutes long on
+    # average, each asking for three times the time it needs.
+    background:
+      every: 5m
+      nodes: [1, 2, 4, 8, 16]
+      runtime: 45m
+      limit_factor: 3
+    # The agent's options, as in its agent.yaml.
+    wait: fcfs
+
+  # Instances made on demand, up to a quota of 128.
+  - name: cloud
+    kind: on-demand
+    nodes: 128
+    cores_per_node: 32
+    price_per_node_hour: 1.50
+    # Instances take about a minute and a half to come up.
+    startup: 90s
+    # Three requests in four are met. The rest never arrive; the site gives
+    # up on each after ten minutes and hands the job back.
+    capacity: 0.75
+    give_up_after: 10m
+    # And for two hours in the middle of the run there is nothing to be had.
+    outages:
+      - {from: 5h, to: 7h}
+    wait: windowed
+
+# Our work, sent through the control plane.
+workload:
+  every: 3m
+  nodes: [1, 2, 4, 8]
+  cores_per_node: 32
+  runtime: 20m
+  limit_factor: 2

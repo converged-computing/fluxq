@@ -173,7 +173,14 @@ func (m *Memory) filter(pred func(Job) bool) []Job {
 			out = append(out, j)
 		}
 	}
-	sort.Slice(out, func(i, k int) bool { return out[i].SubmittedAt.Before(out[k].SubmittedAt) })
+	// Oldest first; two submitted at the same instant in the order of their
+	// ids, so the order never comes from the map.
+	sort.Slice(out, func(i, k int) bool {
+		if !out[i].SubmittedAt.Equal(out[k].SubmittedAt) {
+			return out[i].SubmittedAt.Before(out[k].SubmittedAt)
+		}
+		return out[i].ID < out[k].ID
+	})
 	return out
 }
 

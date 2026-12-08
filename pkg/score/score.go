@@ -95,6 +95,11 @@ func (FirstFeasible) Name() string                                     { return 
 func (FirstFeasible) NeedsFullSet() bool                               { return false }
 func (FirstFeasible) Score(jobspec.Jobspec, matcher.Candidate) float64 { return 0 }
 
+// Seeds gives the seed for each ranking's tie-break shuffle. It is random by
+// default. A simulation replaces it with a seeded source so that a whole run
+// can be repeated exactly; nothing else should.
+var Seeds = rand.Int63
+
 // Rank scores and orders the feasible candidates, breaking ties randomly. It
 // shuffles first, then stable-sorts by score descending, so equal scores come
 // back in random order (no always-same-cluster bias).
@@ -137,7 +142,10 @@ func RankWithTrace(s Scorer, js jobspec.Jobspec, cands []matcher.Candidate) (
 
 	// The seed is recorded so a tie-break can be replayed. Without it, two runs
 	// that scored identically and landed differently look like a decision.
-	tr.ShuffleSeed = rand.Int63()
+	// The candidates are put in a fixed order first: a seed replays a shuffle
+	// only from the same starting order, and an engine may answer in any.
+	sort.SliceStable(feasible, func(i, j int) bool { return feasible[i].Cluster < feasible[j].Cluster })
+	tr.ShuffleSeed = Seeds()
 	shuffler := rand.New(rand.NewSource(tr.ShuffleSeed))
 	shuffler.Shuffle(len(feasible), func(i, j int) {
 		feasible[i], feasible[j] = feasible[j], feasible[i]
