@@ -279,7 +279,7 @@ agent of this kind at all. Terms fixed 2026-12-08:
   scoped piece of work (section 9). Not a site agent, and not what this
   section is about.
 
-### Backends [built: Flux; planned: Slurm, Kubernetes]
+### Backends [built: Flux, Slurm (untested on real Slurm); planned: Kubernetes]
 
 The agent reaches the scheduler through one interface: resources, submit,
 status, cancel, and optionally allocate/release and queue. Decision
@@ -289,51 +289,82 @@ language bindings for now. Why: the agent stays one static binary that runs
 on any login node; the cost (a fork per call, parsing output, polling rather
 than events) is accepted until an experiment shows it matters.
 
-- **Slurm [planned, soon].** The same interface over `sinfo`/`scontrol`
+- **Slurm [built; NOT RUN ON A REAL SLURM].** Written from Slurm's documented
+  formats and tested against canned output only, by agreement (2026-12-08),
+  until it can be run on a real cluster; `pkg/siteagent/slurm.go` marks what
+  to check there. No allocations yet. The same interface over `sinfo`/`scontrol`
   (resources), `sbatch` (submit), `squeue`/`sacct` (status), `scancel`,
   a held job for an allocation, and `squeue` for the queue. Partitions map
   to queues and accounts to banks. Slurm reports its own start estimates,
   which should replace the first-come-first-served estimate there. The hard
   part is rendering a Flux jobspec as a batch script. Must be tested against
   a real Slurm, as Flux is.
-- **Kubernetes [planned].** Two cases: a persistent cluster that is enrolled
+- **Kubernetes [planned].** To be tested in CI with kind (Kubernetes in
+  Docker). Two cases: a persistent cluster that is enrolled
   like any site, and an ephemeral one that is provisioned for work and then
   removed (which meets provisioning, section 9). Open: what "resources",
   "queue" and "wait" mean for a cluster that can grow.
 
-### Decisions the agent makes, and functions it may call [open; not built]
+### Decisions the agent makes, and functions it may call [first step built]
 
-Today every decision the agent makes is a fixed rule: accept an offer if it
-is signed by a listed principal and inside `policy.json`; estimate wait by
-playing the queue forward. The idea (vsoch, 2026-12-08): the agent should be
-able to *reason* about a decision and call functions we provide to carry it
-out, in the manner of MCP tools. Examples: a model that estimates wait better
-than the simple rule; deciding whether to accept an offer now, and then
-calling the function that accepts and submits it.
+The idea (vsoch, 2026-12-08): the agent should be able to *reason* about a
+decision and call functions we provide to carry it out, in the manner of MCP
+tools. For example a model that estimates wait, backed by streaming machine
+learning that learns over a window (as River does), which suits HPC where a
+queue's behaviour drifts through the day; or deciding whether to accept an
+offer, and then calling the function that accepts and submits it. A library
+of such functions, each backed by some kind of model, is the goal.
 
 What this is and is not:
 
-- The agent calls **functions we provide**, each a typed operation on the
-  backend or on its own state (read the queue, estimate wait, accept and
-  submit this offer, decline it with a reason, ask for an allocation). It
-  does not compose commands or run subprocesses of its own choosing.
+- The agent calls **functions we provide**, each a typed operation. It does
+  not compose commands or run subprocesses of its own choosing.
 - It is the *site's* agent deciding about the *site's* part: whether, when
   and how to take work it has been offered.
+- **Policy is the first point of entry** (decided 2026-12-08). An offer meets
+  the signature check and `policy.json` before anything is asked to think, so
+  a job the site does not allow is refused at once and cheaply. Whatever
+  decides afterwards sees only allowed work and can only narrow: its whole
+  vocabulary is "take it" or "not now". It cannot widen what the site does.
 
-Design questions to settle before building:
+**Built** (`pkg/siteagent/decide.go`), each a function with typed facts in,
+a typed answer out, and a fixed rule as the default:
 
-1. *Where the guard sits.* Signature and `policy.json` checks should stay
-   outside whatever reasons, and inside the functions: "accept and submit"
-   refuses unsigned or out-of-policy work whoever calls it. Reasoning can
-   then narrow what the site does (decline, defer, choose among allowed
-   options) but cannot widen it.
-2. *Which decisions are open to it.* Candidates: the wait estimate; accept,
-   defer or decline an offer; when to ask for or release an allocation;
-   which queue or bank to use among those allowed.
-3. *Determinism and audit.* Each decision and the functions it called should
-   be recorded, so a placement can be explained afterwards.
-4. *The default.* The fixed rules remain the behaviour when nothing else is
-   configured, and the fallback when a decider fails or times out.
+1. *Wait estimate* (`WaitEstimator`; `agent run --wait`). `fcfs` is the
+   default (section 6). `windowed` is the first learner: the agent records,
+   for each of its own jobs, what FCFS predicted at submit and what the wait
+   turned out to be, and corrects the estimate by two medians over a sliding
+   window: the ratio actual/predicted for jobs predicted to wait, and the
+   actual wait of jobs predicted to start at once (the site's floor). The
+   ratio is clamped to [0.05, 3]. Estimators are stateless: the window is an
+   input, kept in the agent's state file, so an answer can be reproduced.
+   The arithmetic is tested; **whether it estimates better than FCFS on a
+   real workload is not measured** (experiment E4).
+2. *Taking an offer* (`Decider`; `agent run --decline-over-wait`). Default:
+   take everything policy allows. `DeclineOverWait` turns away shared-queue
+   work the site expects to wait longer than a limit, so it is placed
+   elsewhere. Tested with real Flux: a decider is never asked about a job
+   policy refuses; a declined job goes to the next site.
+
+Limits of what is built, and what is open:
+
+- The actual wait is measured to when the agent noticed the job had started,
+  so it is late by up to one pull.
+- Observations come only from the agent's own jobs, so a site that receives
+  little of our work learns slowly. Other users' jobs could be observed from
+  the queue too.
+- A job declined by every site that could run it fails; it is not held and
+  retried. "Not now" probably deserves a retry after the suggested time.
+- **Not built: the model, and the MCP shape.** There is no reasoning model
+  behind any function yet, and the functions are Go interfaces, not tools a
+  model can list and call. Next: a registry that describes each function
+  (name, purpose, typed input and output) so that an MCP server over it is a
+  thin layer; then a decider that is a model given those tools. To settle:
+  where the model runs (at the site, which may have no outbound access
+  beyond the control plane), what it costs per decision, and recording each
+  decision and the calls behind it so a placement can be explained.
+- Candidates for further decision points: when to ask for or release an
+  allocation; which allowed queue or bank to use.
 
 ## 9. Next: services and provisioning
 
@@ -388,5 +419,7 @@ described here.
 | 2026-12-08 | The site computes its own wait estimate; first come first served on time limits | only the site sees every user's jobs; a conservative, scheduler-independent estimate before a clever one |
 | 2026-12-08 | Backends drive the scheduler's executable as a subprocess; no SDKs for now | one static binary on any login node |
 | 2026-12-08 | A site agent that reasons calls functions we provide; service agents are a separate thing | keep the site's decisions and the control plane's services apart |
+| 2026-12-08 | Policy is the first thing an offer meets; a decider comes after and can only say "not now" | reject cheaply; reasoning may narrow what a site does, never widen it |
+| 2026-12-08 | Slurm backend is built against canned output until a real cluster is available | no Slurm in development or CI yet; marked untested in the code |
 | 2026-12-08 | Descriptive subsystems will be reported by the site's agent | same authority as its resources; deferred until after hardening |
 | 2026-12-08 | The control plane should rebuild job state from what sites report | sites already hold signed work; same idea as re-reporting resources |
