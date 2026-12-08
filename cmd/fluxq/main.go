@@ -50,7 +50,8 @@ identity and site agents (hardened mode: serve --owner-key):
   fluxq enroll --cluster N [--manager flux] [--owned] [--allocations]   # prints a single-use enrollment token
   fluxq agents                                        # enrolled agents and whether they report
   fluxq agent init --dir D --token T --principal PUB  # on the site: enroll
-  fluxq agent run  --dir D [--once] [--long-poll]     # on the site: pull work, submit, report
+  fluxq agent run  --dir D [--once] [--config FILE]   # on the site: pull work, submit, report (options: D/agent.yaml)
+  fluxq agent options --dir D                         # on the site: the options in effect; writes the template if missing
   fluxq agent alloc --dir D --nodes N --time 1h [--name A] [--queue Q] [--bank B]
                                                       # on the site: get an allocation; it joins the fleet as a priority cluster
   fluxq agent allocs --dir D                          # on the site: allocations asked for, and their state

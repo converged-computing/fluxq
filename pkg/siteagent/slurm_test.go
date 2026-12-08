@@ -333,17 +333,19 @@ func TestRenderSlurmQuotingSurvivesARealShell(t *testing.T) {
 }
 
 func TestBackendForManager(t *testing.T) {
-	for name, want := range map[string]string{"flux": "flux", "slurm": "slurm"} {
-		be, err := BackendFor(name)
-		if err != nil || be.Name() != want {
+	for _, name := range Managers {
+		be, err := BackendFor(name, Resolved{})
+		if err != nil || be.Name() != name {
 			t.Errorf("BackendFor(%q): %v %v", name, be, err)
 		}
 	}
-	if _, err := BackendFor("pbs"); err == nil {
+	if _, err := BackendFor("pbs", Resolved{}); err == nil {
 		t.Error("an unknown scheduler has no backend")
 	}
-	// Slurm allocations are not built; the agent must say so, not pretend.
-	if _, ok := any(Slurm{}).(Allocator); ok {
-		t.Error("Slurm is not expected to make allocations yet; update the docs and this test together")
+	// Allocations are built for Flux only; the others must say so, not pretend.
+	for _, be := range []Backend{Slurm{}} {
+		if _, ok := be.(Allocator); ok {
+			t.Errorf("%s is not expected to make allocations yet; update the docs and this test together", be.Name())
+		}
 	}
 }

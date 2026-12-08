@@ -221,6 +221,42 @@ func TestHardenedWalkthrough(t *testing.T) {
 	if _, err := run(t, runAgent, "init", "--dir", filepath.Join(dir, "again"), "--token", token, "--principal", pub); err == nil {
 		t.Fatal("an enrollment token must work once")
 	}
+	// init leaves an options file with everything commented out, so the
+	// agent runs on its defaults until the owner edits it.
+	optionsFile := siteagent.OptionsPath(agentDir)
+	if blob, err := os.ReadFile(optionsFile); err != nil || string(blob) != siteagent.OptionsTemplate {
+		t.Fatalf("agent init must write the options template: %v", err)
+	}
+	if out := must(t, runAgent, "options", "--dir", agentDir); !strings.Contains(out, "wait:               fcfs") ||
+		!strings.Contains(out, "decline_over_wait:  0s") || !strings.Contains(out, "scheduler:          flux") {
+		t.Fatalf("agent options, with the template untouched:\n%s", out)
+	}
+	out = must(t, runAgent, "run", "--dir", agentDir, "--once")
+	if !strings.Contains(out, "wait estimate fcfs; takes all that policy allows") {
+		t.Fatalf("agent run must say what it is running with:\n%s", out)
+	}
+	// What the owner writes there is what the agent runs with ...
+	writeFile(t, optionsFile, "wait: windowed\ndecline_over_wait: 30m\n")
+	if out := must(t, runAgent, "run", "--dir", agentDir, "--once"); !strings.Contains(out, "wait estimate windowed; declines work that would wait over 30m0s") {
+		t.Fatalf("agent run must take its options from the file:\n%s", out)
+	}
+	// ... a flag overrides the file for one run, and another file can be named ...
+	if out := must(t, runAgent, "run", "--dir", agentDir, "--once", "--wait", "fcfs", "--decline-over-wait", "0"); !strings.Contains(out, "wait estimate fcfs; takes all that policy allows") {
+		t.Fatalf("a flag must override the options file:\n%s", out)
+	}
+	other := writeFile(t, filepath.Join(dir, "other.yaml"), "decline_over_wait: 1h\n")
+	if out := must(t, runAgent, "run", "--dir", agentDir, "--once", "--config", other); !strings.Contains(out, "wait estimate fcfs; declines work that would wait over 1h0m0s") {
+		t.Fatalf("--config must name the options file:\n%s", out)
+	}
+	// ... and a file the agent cannot make sense of stops it from starting.
+	writeFile(t, optionsFile, "wiat: windowed\n")
+	if _, err := run(t, runAgent, "run", "--dir", agentDir, "--once"); err == nil || !strings.Contains(err.Error(), "wiat") {
+		t.Fatalf("a misspelt option must be refused, naming it: %v", err)
+	}
+	if _, err := run(t, runAgent, "run", "--dir", agentDir, "--once", "--config", filepath.Join(dir, "missing.yaml")); err == nil {
+		t.Fatal("a --config file that does not exist must be refused")
+	}
+	writeFile(t, optionsFile, siteagent.OptionsTemplate)
 	must(t, runAgent, "run", "--dir", agentDir, "--once")
 
 	// 5. Back on the user's machine.

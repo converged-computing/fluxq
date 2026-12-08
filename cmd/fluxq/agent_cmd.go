@@ -111,6 +111,13 @@ func runEnroll(args []string) error {
 	if *cluster == "" {
 		return fmt.Errorf("usage: fluxq enroll --cluster NAME [--manager flux|slurm] [--owned] [--allocations] [--ttl 15m]")
 	}
+	known := false
+	for _, m := range siteagent.Managers {
+		known = known || m == *manager
+	}
+	if !known {
+		return fmt.Errorf("--manager %q: an agent drives one of: %s", *manager, strings.Join(siteagent.Managers, ", "))
+	}
 	req := map[string]any{"cluster": *cluster, "manager": *manager, "owned": *owned, "ttl_s": int(ttl.Seconds())}
 	if *allocations {
 		req["scopes"] = []string{protocol.ScopeReport, protocol.ScopeAcceptWork, protocol.ScopeAllocate}
@@ -213,40 +220,65 @@ func runAgent(args []string) error {
 		dir := fs.String("dir", "", "agent directory")
 		once := fs.Bool("once", false, "do one pull and exit")
 		longPoll := fs.Bool("long-poll", false, "let the control plane hold each pull open (up to one interval) so offers arrive at once; default is a plain pull per interval")
-		waitEst := fs.String("wait", "fcfs", "how the site estimates a new job's wait: fcfs (the queue played forward first come, first served) | windowed (that, corrected by how this agent's recent jobs really fared)")
-		declineOver := fs.Duration("decline-over-wait", 0, "turn away work the site's policy allows when it would wait in the shared queue longer than this, so it is placed somewhere it starts sooner (0: take all that policy allows)")
+		config := fs.String("config", "", "options file (default: agent.yaml in the agent directory, which `agent init` writes with every option explained)")
+		waitEst := fs.String("wait", "", "how the site estimates a new job's wait: fcfs | windowed (overrides the options file)")
+		declineOver := fs.Duration("decline-over-wait", 0, "turn away work that would wait in the shared queue longer than this; 0 takes all that policy allows (overrides the options file)")
 		_ = fs.Parse(args[1:])
 		if *dir == "" {
-			return fmt.Errorf("usage: fluxq agent run --dir D [--once] [--long-poll] [--wait fcfs|windowed] [--decline-over-wait 30m]")
+			return fmt.Errorf("usage: fluxq agent run --dir D [--once] [--config FILE] [--long-poll] [--wait fcfs|windowed] [--decline-over-wait 30m]")
 		}
-		estimator, err := siteagent.WaitEstimatorFor(*waitEst)
+		path := *config
+		if path == "" {
+			path = siteagent.OptionsPath(*dir)
+		} else if _, err := os.Stat(path); err != nil {
+			return fmt.Errorf("--config: %w", err)
+		}
+		opt, err := siteagent.LoadOptions(path)
 		if err != nil {
 			return err
 		}
-		if *declineOver < 0 {
-			return fmt.Errorf("--decline-over-wait cannot be negative")
+		// A flag that was given wins over the file, for this run.
+		fs.Visit(func(f *flag.Flag) {
+			switch f.Name {
+			case "long-poll":
+				opt.LongPoll = longPoll
+			case "wait":
+				opt.Wait = waitEst
+			case "decline-over-wait":
+				text := declineOver.String()
+				opt.DeclineOverWait = &text
+			}
+		})
+		resolved, err := opt.Resolve()
+		if err != nil {
+			return err
+		}
+		cfg, err := siteagent.ReadConfig(*dir)
+		if err != nil {
+			return err
+		}
+		backend, err := siteagent.BackendFor(cfg.Manager, resolved)
+		if err != nil {
+			return err
 		}
 		logger := log.New(os.Stdout, "agent ", log.Ltime)
-		backend, err := siteagent.BackendOf(*dir)
-		if err != nil {
-			return err
-		}
 		a, err := siteagent.Open(*dir, backend, logger)
 		if err != nil {
 			return err
 		}
-		if *longPoll {
-			a.Config.LongPoll = true
-		}
-		a.Estimator = estimator
-		if *declineOver > 0 {
-			a.Decider = siteagent.DeclineOverWait{MaxWaitS: int(declineOver.Seconds())}
+		if err := resolved.Apply(a); err != nil {
+			return err
 		}
 		mode := "plain pull"
 		if a.Config.LongPoll {
 			mode = "long poll"
 		}
 		logger.Printf("agent %s for cluster %q -> %s (%s every %ds)", a.Config.Agent, a.Config.Cluster, a.Config.URL, mode, a.Config.HeartbeatS)
+		decline := "takes all that policy allows"
+		if resolved.DeclineOverWait > 0 {
+			decline = "declines work that would wait over " + resolved.DeclineOverWait.String()
+		}
+		logger.Printf("scheduler %s; wait estimate %s; %s (options: %s)", backend.Name(), resolved.Wait, decline, path)
 		if *once {
 			_, err := a.Step(0)
 			return err
@@ -356,6 +388,45 @@ func runAgent(args []string) error {
 			return err
 		}
 		fmt.Println("released", *name)
+		return nil
+	case "options":
+		// Shows what `agent run` would use, and writes the commented template
+		// into a directory that was enrolled before there was one.
+		fs := flag.NewFlagSet("agent options", flag.ExitOnError)
+		dir := fs.String("dir", "", "agent directory")
+		_ = fs.Parse(args[1:])
+		if *dir == "" {
+			return fmt.Errorf("usage: fluxq agent options --dir D")
+		}
+		cfg, err := siteagent.ReadConfig(*dir)
+		if err != nil {
+			return err
+		}
+		wrote, err := siteagent.WriteOptionsTemplate(*dir)
+		if err != nil {
+			return err
+		}
+		path := siteagent.OptionsPath(*dir)
+		if wrote {
+			fmt.Printf("wrote %s with every option commented out at its default\n", path)
+		}
+		opt, err := siteagent.LoadOptions(path)
+		if err != nil {
+			return err
+		}
+		r, err := opt.Resolve()
+		if err != nil {
+			return err
+		}
+		fmt.Printf("options file:       %s\n", path)
+		fmt.Printf("scheduler:          %s (set when the site was enrolled)\n", cfg.Manager)
+		fmt.Printf("long_poll:          %v\n", r.LongPoll || cfg.LongPoll)
+		fmt.Printf("wait:               %s\n", r.Wait)
+		fmt.Printf("decline_over_wait:  %s\n", r.DeclineOverWait)
+		if cfg.Manager == "kubernetes" {
+			k := r.Kubernetes
+			fmt.Printf("kubernetes:         namespace=%q context=%q kubeconfig=%q image=%q\n", k.Namespace, k.Context, k.Kubeconfig, k.Image)
+		}
 		return nil
 	case "pause", "resume":
 		fs := flag.NewFlagSet("agent "+args[0], flag.ExitOnError)
