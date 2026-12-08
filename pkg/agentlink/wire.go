@@ -45,6 +45,9 @@ func Wire(l *Link, m *manager.Manager) {
 	}
 	m.AgentDriver = &Driver{Link: l}
 	m.Placeable = l.Placeable
+	m.Wait = func(cluster string, js jobspec.Jobspec) (int, bool) {
+		return l.Wait(cluster, js.Nodes())
+	}
 	m.CanRun = func(cluster string, js jobspec.Jobspec) (bool, string) {
 		return l.CanRun(cluster, js.Duration())
 	}

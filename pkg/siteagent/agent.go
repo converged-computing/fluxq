@@ -614,6 +614,16 @@ func (a *Agent) heartbeat() (protocol.Heartbeat, error) {
 	} else {
 		hb.Limits = protocol.Limits{Accounts: p.Banks, QoS: p.Queues, MaxJobs: p.MaxActiveJobs}
 	}
+	// How long a new job would wait here, for the control plane to weigh
+	// against other sites. No estimate is better than a wrong one: if the
+	// queue cannot be read, none is sent.
+	if qr, ok := a.Backend.(Queuer); ok {
+		if q, err := qr.Queue(); err != nil {
+			a.logf("queue: %v", err)
+		} else {
+			hb.ETABuckets = WaitBuckets(q)
+		}
+	}
 	a.reportOwned(&hb)
 	keys := make([]string, 0, len(a.st.Work))
 	for k := range a.st.Work {

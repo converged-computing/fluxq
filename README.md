@@ -387,6 +387,29 @@ The agent asks for work with a plain request every heartbeat and nothing is
 held open (`fluxq agent run --long-poll` opts into held requests, bounded by one
 heartbeat, when offers must arrive within the second).
 
+### Choosing between sites: the one where the job starts sooner
+
+A shared site's queue is not ours to manage, but it is the site's to describe.
+On every pull the agent reads the site's queue (every user's jobs, with
+`flux jobs -A`) and reports how long a new job of a few sizes would wait. The
+control plane ranks on that: between sites that could both run a job, it goes
+where it starts sooner, and `fluxq satisfy` shows the estimate it used.
+
+```
+$ ./bin/fluxq satisfy --file examples/job-hostname.json
+CLUSTER          SCORE   FREE-NOW FREE   WAIT     MATCHED
+birch            0.75    true     4      0s
+hazel            -1.25   true     4      20m0s
+```
+
+The estimate is conservative on purpose. It plays the queue forward first
+come, first served, on whole nodes, taking each job's time limit as its run
+time (an hour for a job with none). A real scheduler backfills and jobs end
+early, so a job rarely waits longer than this says. The wait is one term of
+the score: a long queue outweighs a better fit, a few seconds does not, and no
+wait outweighs a subsystem the job asked for. An allocation you hold that is
+free now still comes first.
+
 ### Choosing the match engines
 
 Matching is two questions, and each can be given to a different engine:

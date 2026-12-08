@@ -148,3 +148,68 @@ func TestRankStillBehavesTheSame(t *testing.T) {
 		}
 	}
 }
+
+func waiting(s int) *int { return &s }
+
+// Between sites that are otherwise equal the job goes where it starts sooner,
+// every time, and the trace says that is why.
+func TestTheShorterWaitWins(t *testing.T) {
+	for i := 0; i < 50; i++ {
+		ranked, tr := score.RankWithTrace(score.Default{}, job(), []matcher.Candidate{
+			{Cluster: "deep", Feasible: true, FreeNow: true, FreeNodes: 4, EstWaitS: waiting(1200)},
+			{Cluster: "idle", Feasible: true, FreeNow: true, FreeNodes: 4, EstWaitS: waiting(0)},
+			{Cluster: "short", Feasible: true, FreeNow: true, FreeNodes: 4, EstWaitS: waiting(30)},
+		})
+		if got := ranked[0].Cluster + " " + ranked[1].Cluster + " " + ranked[2].Cluster; got != "idle short deep" {
+			t.Fatalf("ranked %q, want the shortest wait first", got)
+		}
+		if len(tr.TiedAtTop) != 0 {
+			t.Fatalf("a difference in wait is a decision, not a tie: %v", tr.TiedAtTop)
+		}
+		if w := tr.Ranked[2].Terms["wait"]; w >= 0 || tr.Ranked[2].EstWaitS == nil {
+			t.Fatalf("the trace must show what the wait cost: %+v", tr.Ranked[2])
+		}
+	}
+}
+
+// What a wait may and may not outweigh.
+func TestWhatAWaitIsWorth(t *testing.T) {
+	first := func(cands ...matcher.Candidate) string {
+		return score.Rank(score.Default{}, job(), cands)[0].Cluster
+	}
+	// A site that has said nothing about its queue is not marked down for it.
+	silent := matcher.Candidate{Cluster: "silent", Feasible: true, FreeNow: true, FreeNodes: 4}
+	if s, z := (score.Default{}).Score(job(), silent), (score.Default{}).Score(job(),
+		matcher.Candidate{Cluster: "idle", Feasible: true, FreeNow: true, FreeNodes: 4, EstWaitS: waiting(0)}); s != z {
+		t.Errorf("no estimate scored %v and no wait scored %v; they should be the same", s, z)
+	}
+	// A long wait outweighs the best possible fit ...
+	if got := first(
+		matcher.Candidate{Cluster: "snug-but-deep", Feasible: true, FreeNow: true, FreeNodes: 2, EstWaitS: waiting(3600)},
+		matcher.Candidate{Cluster: "roomy-and-idle", Feasible: true, FreeNow: true, FreeNodes: 64, EstWaitS: waiting(0)},
+	); got != "roomy-and-idle" {
+		t.Errorf("an hour's wait should outweigh a better fit; chose %s", got)
+	}
+	// ... a few seconds does not ...
+	if got := first(
+		matcher.Candidate{Cluster: "snug", Feasible: true, FreeNow: true, FreeNodes: 2, EstWaitS: waiting(5)},
+		matcher.Candidate{Cluster: "roomy", Feasible: true, FreeNow: true, FreeNodes: 64, EstWaitS: waiting(0)},
+	); got != "snug" {
+		t.Errorf("five seconds should not outweigh a better fit; chose %s", got)
+	}
+	// ... and no wait is worth giving up something the job asked for.
+	if got := first(
+		matcher.Candidate{Cluster: "has-it", Feasible: true, FreeNow: true, FreeNodes: 4, Matched: []string{"software"}, EstWaitS: waiting(30 * 24 * 3600)},
+		matcher.Candidate{Cluster: "idle", Feasible: true, FreeNow: true, FreeNodes: 4, EstWaitS: waiting(0)},
+	); got != "has-it" {
+		t.Errorf("a matched subsystem must outweigh any wait; chose %s", got)
+	}
+	// Resources we hold and can start on now still come before a shared
+	// site, even an idle one.
+	if got := first(
+		matcher.Candidate{Cluster: "ours", Feasible: true, FreeNow: true, Owned: true, FreeNodes: 4},
+		matcher.Candidate{Cluster: "idle", Feasible: true, FreeNow: true, FreeNodes: 4, EstWaitS: waiting(0)},
+	); got != "ours" {
+		t.Errorf("an allocation we hold should come first; chose %s", got)
+	}
+}

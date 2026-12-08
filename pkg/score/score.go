@@ -50,7 +50,30 @@ func (Default) Score(js jobspec.Jobspec, c matcher.Candidate) float64 {
 	if c.FreeNow {
 		free = 0.5
 	}
-	return matched*10 + fit + free + ownedFree(c)
+	return matched*10 + fit + free + ownedFree(c) + wait(c)
+}
+
+// wait takes points off a cluster for how long the job would sit in its queue
+// before starting, by the cluster's own estimate. Two sites that are
+// otherwise equal are then no longer a coin toss: the job goes where it
+// starts sooner.
+//
+// The penalty grows with the wait and levels off: nothing for no wait, half
+// of waitWeight at waitHalfS, never more than waitWeight. So a long queue
+// outweighs a better fit and the free-now bonus together (1.5 at most), a
+// short one does not, and no wait is ever worth giving up a matched
+// subsystem (10). A cluster that gave no estimate is not penalised.
+const (
+	waitWeight = 3.0
+	waitHalfS  = 600.0
+)
+
+func wait(c matcher.Candidate) float64 {
+	if c.EstWaitS == nil || *c.EstWaitS <= 0 {
+		return 0
+	}
+	w := float64(*c.EstWaitS)
+	return -waitWeight * w / (w + waitHalfS)
 }
 
 // ownedFree puts resources we hold and can start on at once ahead of a queue
@@ -134,7 +157,7 @@ func RankWithTrace(s Scorer, js jobspec.Jobspec, cands []matcher.Candidate) (
 
 	for _, c := range feasible {
 		e := Ranking{Cluster: c.Cluster, Score: c.Score, Matched: c.Matched,
-			FreeNow: c.FreeNow, FreeNodes: c.FreeNodes, Offline: c.Offline}
+			FreeNow: c.FreeNow, FreeNodes: c.FreeNodes, Offline: c.Offline, EstWaitS: c.EstWaitS}
 		if d, ok := s.(Explainer); ok {
 			e.Terms = d.Explain(js, c)
 		}
@@ -184,6 +207,9 @@ type Ranking struct {
 	FreeNow   bool               `json:"free_now"`
 	FreeNodes int                `json:"free_nodes"`
 	Offline   string             `json:"offline,omitempty"` // why nothing can be sent there now
+	// EstWaitS is the cluster's own estimate of the job's wait in its
+	// queue, in seconds; nil when it gave none.
+	EstWaitS *int `json:"est_wait_s,omitempty"`
 }
 
 // Rejection is one cluster that could not run the job, and what it lacked.
@@ -219,6 +245,7 @@ func (d Default) Explain(js jobspec.Jobspec, c matcher.Candidate) map[string]flo
 		"fit":      1.0 / float64(1+surplus),
 		"free_now": free,
 		"owned":    ownedFree(c),
+		"wait":     wait(c),
 		"surplus":  float64(surplus),
 	}
 }

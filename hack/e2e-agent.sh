@@ -120,6 +120,18 @@ until_ok 30 "hazel to take work again" sh -c "'$BIN' agents --server '$URL' | gr
 until_ok 90 "the job that waited out the pause to complete" \
     sh -c "[ \"\$('$BIN' jobs --server '$URL' | grep -c COMPLETED)\" -ge 2 ]"
 
+say "5c. the site says how long a job would wait in its queue"
+"$BIN" satisfy "${S[@]}" --file "$JOB" | tee "$work/satisfy.out"
+grep hazel "$work/satisfy.out" | grep -qw 0s || fail "an idle site should report no wait"
+# Somebody else's job, put straight into Flux, on every node for ten minutes.
+other=$(flux submit -N"$(flux getattr size)" -t 10m sleep 600)
+until_ok 30 "hazel to report a wait of minutes" \
+    sh -c "'$BIN' satisfy --server '$URL' --file '$JOB' | grep hazel | grep -Eq ' [0-9]+m[0-9]+s '"
+"$BIN" satisfy "${S[@]}" --file "$JOB"
+flux cancel "$other"
+until_ok 30 "hazel's wait to clear with its queue" \
+    sh -c "'$BIN' satisfy --server '$URL' --file '$JOB' | grep hazel | grep -qw 0s"
+
 say "6. what must be refused"
 refused "an enrollment token used twice" \
     "$BIN" agent init --dir "$work/agent2" --token "$TOKEN" --principal "$PUB"
