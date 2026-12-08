@@ -227,7 +227,7 @@ Every agent command, and where it is run:
 | command | run it | what it does |
 |---|---|---|
 | `fluxq key generate [--out PATH]` | your machine | makes your user key; never overwrites one |
-| `fluxq enroll --cluster N [--manager flux] [--allocations] [--owned] [--ttl 15m]` | your machine | prints a single-use token for one site |
+| `fluxq enroll --cluster N [--manager flux\|slurm] [--allocations] [--owned] [--ttl 15m]` | your machine | prints a single-use token for one site, and says which scheduler its agent will drive |
 | `fluxq agents` | your machine | enrolled agents, their allocations, `ok` or why not |
 | `fluxq agent revoke --id A` | your machine | cuts an agent off; its work is planned again |
 | `FLUXQ_ENROLL_TOKEN=T fluxq agent init --dir D --principal PUB [--cluster NAME]` | the site | spends the token, makes the agent key, writes `policy.json` |
@@ -237,6 +237,24 @@ Every agent command, and where it is run:
 | `fluxq agent alloc --dir D --nodes N --time 1h [--name A] [--queue Q] [--bank B]` | the site | asks the site scheduler for an allocation |
 | `fluxq agent allocs --dir D` | the site | allocations asked for and their state |
 | `fluxq agent release --dir D --name A` | the site | gives an allocation back early |
+
+#### Which scheduler the agent drives
+
+The agent reaches a site's scheduler through one small interface (resources,
+render, submit, status, cancel, and optionally the queue and allocations),
+and each scheduler is one implementation of it that runs the scheduler's own
+commands. Which one is decided when the site is enrolled:
+
+| `--manager` | commands it runs | state |
+|---|---|---|
+| `flux` (default) | `flux` | tested against real Flux instances on every pull request |
+| `slurm` | `sinfo`, `sbatch`, `scontrol`, `sacct`, `squeue`, `scancel` | **not yet run on a real Slurm.** Written from Slurm's documented formats and tested against canned output only; `pkg/siteagent/slurm.go` lists what to check on a real cluster. No allocations yet |
+
+A Flux jobspec is given to Flux unchanged. For Slurm it is translated into a
+batch script (nodes, tasks, cores per task, GPUs per node, time limit, queue
+as partition, bank as account, environment, working directory, and the
+command under `srun`); a jobspec that cannot be translated faithfully is
+refused.
 
 #### Try all of it on one machine
 

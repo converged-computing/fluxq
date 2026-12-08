@@ -910,7 +910,7 @@ func (a *Agent) offer(o protocol.Offer) {
 		a.reject(o, reasonOf(err))
 		return
 	}
-	native, err := RenderFlux(stmt.Jobspec, o.Work, o.Attempt)
+	native, err := backend.Render(stmt.Jobspec, o.Work, o.Attempt)
 	if err != nil {
 		a.reject(o, protocol.Reason{Code: protocol.CodeUnsupported, Detail: "cannot render: " + err.Error()})
 		return
