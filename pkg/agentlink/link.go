@@ -351,6 +351,40 @@ func (l *Link) route(cluster string) (a Agent, target string, al *allocation, ok
 	return a, protocol.TargetShared, nil, ok
 }
 
+// Bounds on what an agent may say about its queue.
+const (
+	maxWaitS     = 30 * 24 * 3600
+	maxWaitNodes = 1 << 24
+)
+
+// Wait is how long the site last said a job of this many nodes would wait in
+// its queue, in seconds. It is the site's own estimate (see siteagent's
+// EstimateWait): the estimate for the smallest job size it reported that is
+// at least this large. It is unknown for a cluster with no agent, for an
+// allocation (which the control plane accounts for exactly), and for a site
+// that reported no estimate.
+func (l *Link) Wait(cluster string, nodes int) (seconds int, known bool) {
+	l.mu.Lock()
+	a, _, al, ok := l.route(cluster)
+	l.mu.Unlock()
+	if !ok || al != nil {
+		return 0, false
+	}
+	best := -1
+	for i, b := range a.ETABuckets {
+		if b.Partition != "" || b.Nodes < nodes {
+			continue
+		}
+		if best < 0 || b.Nodes < a.ETABuckets[best].Nodes {
+			best = i
+		}
+	}
+	if best < 0 {
+		return 0, false
+	}
+	return a.ETABuckets[best].EstWaitS, true
+}
+
 // Placeable reports whether new work may be put on a cluster right now. A
 // cluster that is not agent-managed is always placeable as far as the link
 // knows.
@@ -643,7 +677,10 @@ func (l *Link) applyHeartbeat(a *Agent, env protocol.Envelope) error {
 		hb.ETABuckets = hb.ETABuckets[:maxListed]
 	}
 	for i := range hb.ETABuckets {
-		hb.ETABuckets[i].Partition = clean(hb.ETABuckets[i].Partition, maxNativeLen)
+		b := &hb.ETABuckets[i]
+		b.Partition = clean(b.Partition, maxNativeLen)
+		b.Nodes = min(max(b.Nodes, 0), maxWaitNodes)
+		b.EstWaitS = min(max(b.EstWaitS, 0), maxWaitS)
 	}
 	a.ETABuckets = hb.ETABuckets
 	if err := l.applyOwned(a, hb.Owned); err != nil {

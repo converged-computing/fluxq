@@ -411,3 +411,62 @@ func TestFluxQueues(t *testing.T) {
 		t.Errorf("the job ended %s in queue %q, want COMPLETED in the default queue", res, queueOf(id))
 	}
 }
+
+// What the backend reads of the queue, from a real instance holding real
+// jobs that the agent did not submit: other users' work, as far as it knows.
+func TestFluxQueueAndTheWaitItImplies(t *testing.T) {
+	f, inst := realFlux(t, 4)
+	q, err := f.Queue()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if q.Nodes != 4 || q.Free != 4 || len(q.Jobs) != 0 {
+		t.Fatalf("an idle 4-node instance: %+v", q)
+	}
+	for _, b := range WaitBuckets(q) {
+		if b.EstWaitS != 0 {
+			t.Fatalf("an idle instance reported a wait: %+v", b)
+		}
+	}
+
+	// One job holds every node for up to five minutes; behind it wait a
+	// two-node job with a two-minute limit and one that asks for cores only
+	// and has no limit at all.
+	running := inst.Flux("submit", "-N4", "-t", "5m", "sleep", "300")
+	inst.WaitState(running, "RUN")
+	inst.Flux("submit", "-N2", "-t", "2m", "hostname")
+	inst.Flux("submit", "-n1", "hostname")
+	inst.WaitFor("three jobs to be listed", func(jobs []fluxtest.Job) bool { return len(jobs) == 3 })
+
+	q, err = f.Queue()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if q.Nodes != 4 || q.Free != 0 || len(q.Jobs) != 3 {
+		t.Fatalf("a full instance with two jobs waiting: %+v", q)
+	}
+	run, two, cores := q.Jobs[0], q.Jobs[1], q.Jobs[2]
+	if !run.Running || run.Nodes != 4 || run.Seconds < 240 || run.Seconds > 300 {
+		t.Errorf("the running job: %+v", run)
+	}
+	if two.Running || two.Nodes != 2 || two.Seconds != 120 {
+		t.Errorf("the waiting two-node job: %+v", two)
+	}
+	if cores.Running || cores.Nodes != 1 || cores.Seconds != 0 {
+		t.Errorf("the waiting job with cores only and no limit: %+v", cores)
+	}
+	// A one-node job submitted now starts when the running job ends, beside
+	// the two waiting; all four nodes are not free again until the two-node
+	// job's limit has passed too.
+	waits := map[int]int{}
+	for _, b := range WaitBuckets(q) {
+		waits[b.Nodes] = b.EstWaitS
+	}
+	if w := waits[1]; w < 240 || w > 300 {
+		t.Errorf("wait for one node: %ds, want the running job's time left", w)
+	}
+	if w := waits[4]; w < waits[1]+120 {
+		t.Errorf("wait for four nodes: %ds, want at least 120s more than one node's %ds", w, waits[1])
+	}
+	inst.Flux("cancel", "--all")
+}

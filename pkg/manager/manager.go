@@ -48,6 +48,9 @@ type Manager struct {
 	// how a cluster whose agent has gone quiet stops receiving new work while
 	// staying visible to /satisfy.
 	Placeable func(clusterID string) (ok bool, why string)
+	// Wait (optional) is how long the cluster itself says this job would
+	// wait in its queue, in seconds, when it has said.
+	Wait func(cluster string, js jobspec.Jobspec) (seconds int, known bool)
 	// CanRun, when set, is asked whether this particular job may be put on a
 	// cluster that is otherwise placeable. An allocation that ends before the
 	// job would is the case it exists for.
@@ -490,12 +493,17 @@ func (m *Manager) Satisfy(js jobspec.Jobspec) []matcher.Candidate {
 // reports again, so its free capacity is not counted and it ranks last.
 func (m *Manager) evaluate(js jobspec.Jobspec) []matcher.Candidate {
 	cands := m.Matcher.Evaluate(js)
-	if m.Placeable == nil {
-		return cands
-	}
 	for i := range cands {
-		if ok, why := m.Placeable(cands[i].Cluster); !ok {
-			cands[i].Offline, cands[i].FreeNow, cands[i].FreeNodes = why, false, 0
+		if m.Placeable != nil {
+			if ok, why := m.Placeable(cands[i].Cluster); !ok {
+				cands[i].Offline, cands[i].FreeNow, cands[i].FreeNodes = why, false, 0
+				continue // what it said about its queue is as stale as the rest
+			}
+		}
+		if m.Wait != nil && cands[i].Feasible {
+			if s, known := m.Wait(cands[i].Cluster, js); known {
+				cands[i].EstWaitS = &s
+			}
 		}
 	}
 	return cands

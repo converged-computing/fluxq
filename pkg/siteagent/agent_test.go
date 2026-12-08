@@ -1142,3 +1142,82 @@ func TestPausedAgentTakesNoNewWork(t *testing.T) {
 		t.Error("pausing a directory that holds no agent must be an error")
 	}
 }
+
+// Two sites the same in every way but one: hazel's queue is deep with work
+// that is not ours, and birch is idle. Each site says how long a new job
+// would wait, and the job goes where it starts sooner. Without that the two
+// tie and the choice is a coin toss.
+func TestJobGoesToTheSiteWhereItStartsSooner(t *testing.T) {
+	r := newRig(t)
+	birchFlux, birchInst := site(t, 4)
+	birch := r.enroll("birch", filepath.Join(t.TempDir(), "birch"), birchFlux)
+
+	// Somebody else's work at hazel, put there directly: one job on every
+	// node for up to ten minutes, and another like it waiting behind.
+	busy := r.inst.Flux("submit", "-N4", "-t", "10m", "sleep", "600")
+	r.inst.WaitState(busy, "RUN")
+	r.inst.Flux("submit", "-N4", "-t", "10m", "sleep", "600")
+	r.inst.WaitCount(2)
+
+	r.pull()
+	r.step(birch)
+	r.m.Step()
+
+	one := mustSpec(t, jobJSON(1, 60, "hostname"))
+	waits := map[string]int{}
+	ranked := r.m.Satisfy(one)
+	for _, c := range ranked {
+		if c.EstWaitS == nil {
+			t.Fatalf("%s gave no estimate of its wait: %+v", c.Cluster, c)
+		}
+		waits[c.Cluster] = *c.EstWaitS
+	}
+	if len(ranked) != 2 || ranked[0].Cluster != "birch" {
+		t.Fatalf("the idle site must rank first: %+v", ranked)
+	}
+	if waits["birch"] != 0 {
+		t.Errorf("an idle site reported a wait of %ds", waits["birch"])
+	}
+	// One job with up to ten minutes left, and ten more behind it.
+	if w := waits["hazel"]; w < 1000 || w > 1200 {
+		t.Errorf("hazel's wait: %ds, want about twenty minutes", w)
+	}
+	if _, tr := r.m.SatisfyWithTrace(one); len(tr.TiedAtTop) != 0 || tr.Selected != "birch" {
+		t.Errorf("the choice must be a decision, not a tie: selected %q, tied %v", tr.Selected, tr.TiedAtTop)
+	}
+
+	// And that is where the work really goes, every time.
+	for i := 0; i < 4; i++ {
+		id := r.submit(jobJSON(1, 60, "hostname"))
+		r.m.Step()
+		if j := r.want(id, queue.Offered); j.ClusterID != "birch" {
+			t.Fatalf("job %d was offered to %s, where it would wait %ds", i, j.ClusterID, waits[j.ClusterID])
+		}
+		r.step(birch)
+		r.m.Step()
+	}
+	for _, j := range birchInst.WaitCount(4) {
+		if res := birchInst.WaitResult(j.ID); res != "COMPLETED" {
+			t.Errorf("job %s at birch ended %s", j.ID, res)
+		}
+	}
+	if n := r.inst.Count(); n != 2 {
+		t.Errorf("hazel has %d jobs, want only the two that were there", n)
+	}
+
+	// The estimate follows the site: when hazel's queue clears, so does its wait.
+	r.inst.Flux("cancel", "--all")
+	r.inst.WaitFor("hazel's queue to clear", func(jobs []fluxtest.Job) bool {
+		for _, j := range jobs {
+			if j.State != "INACTIVE" {
+				return false
+			}
+		}
+		return true
+	})
+	r.advance(time.Second)
+	r.pull()
+	if w, known := r.link.Wait("hazel", 1); !known || w != 0 {
+		t.Errorf("hazel is idle again and reports a wait of %ds (known=%v)", w, known)
+	}
+}

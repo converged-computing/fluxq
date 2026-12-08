@@ -51,8 +51,12 @@ type Candidate struct {
 	// it last reported is not counted on: FreeNow is false and FreeNodes is 0
 	// until it is heard from again. It can still be Feasible: the job could
 	// run there once it is back.
-	Offline string  `json:"offline,omitempty"`
-	Score   float64 `json:"score"`
+	Offline string `json:"offline,omitempty"`
+	// EstWaitS is how long the cluster itself says this job would wait in
+	// its queue before starting, in seconds. Nil when it has not said: a
+	// cluster with no agent, or an allocation, where FreeNow is exact.
+	EstWaitS *int    `json:"est_wait_s,omitempty"`
+	Score    float64 `json:"score"`
 }
 
 // The match seam is split along the line between what the control plane can

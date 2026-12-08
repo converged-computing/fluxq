@@ -710,3 +710,45 @@ func TestAPausedAgentIsNotOfferedWork(t *testing.T) {
 		t.Errorf("pausing and resuming belong in the audit trail: %s", kinds)
 	}
 }
+
+// The wait a site reports is the site's to say and the control plane's to
+// read: for the smallest job size reported that is at least the job's, and
+// not at all for a cluster that has said nothing.
+func TestWaitIsReadFromWhatTheSiteReported(t *testing.T) {
+	c := &clock{time.Now()}
+	l := New(NewMemory(), Config{HeartbeatInterval: 10 * time.Second})
+	l.Now = c.now
+	hooked(l)
+	hazel := join(t, l, "hazel")
+	report(t, l, c, hazel, "hazel", 8)
+	if _, known := l.Wait("hazel", 1); known {
+		t.Error("a site that has reported no estimate has no known wait")
+	}
+	if _, known := l.Wait("nowhere", 1); known {
+		t.Error("a cluster with no agent has no known wait")
+	}
+	hb := protocol.Heartbeat{ETABuckets: []protocol.ETABucket{
+		{Nodes: 8, EstWaitS: 900}, {Nodes: 1, EstWaitS: 0}, {Nodes: 2, EstWaitS: 60},
+		{Nodes: 4, EstWaitS: -5},                    // a negative wait is read as none
+		{Partition: "debug", Nodes: 3, EstWaitS: 1}, // another queue's estimate is not this job's
+		{Nodes: 1 << 30, EstWaitS: 1 << 40},         // an absurd one is cut down to the bound
+	}}
+	if _, err := l.Sync(hazel, beat(t, c, hazel, hb), 0); err != nil {
+		t.Fatal(err)
+	}
+	for nodes, want := range map[int]int{1: 0, 2: 60, 3: 0, 4: 0, 5: 900, 8: 900} {
+		if got, known := l.Wait("hazel", nodes); !known || got != want {
+			t.Errorf("wait for %d nodes: %d (known=%v), want %d", nodes, got, known, want)
+		}
+	}
+	if got, known := l.Wait("hazel", 9); !known || got != maxWaitS {
+		t.Errorf("wait for more nodes than the site's largest estimate: %d (known=%v)", got, known)
+	}
+	// A new report replaces the old one whole.
+	if _, err := l.Sync(hazel, beat(t, c, hazel, protocol.Heartbeat{}), 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, known := l.Wait("hazel", 1); known {
+		t.Error("an estimate the site no longer reports must not linger")
+	}
+}

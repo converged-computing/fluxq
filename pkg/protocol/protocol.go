@@ -136,6 +136,11 @@ type Limits struct {
 	MaxJobs  int      `json:"max_jobs,omitempty"`
 }
 
+// ETABucket is the site's estimate of how long a job of a given size would
+// wait in its queue if submitted now. The site works it out (it alone sees
+// every user's jobs) and reports a few sizes on each heartbeat; the control
+// plane reads the one for the smallest size at least as large as the job, and
+// uses it only to choose between sites.
 type ETABucket struct {
 	Partition string `json:"partition,omitempty"`
 	Nodes     int    `json:"nodes"`
