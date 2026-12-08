@@ -48,6 +48,7 @@ func Wire(l *Link, m *manager.Manager) {
 	m.Wait = func(cluster string, js jobspec.Jobspec) (int, bool) {
 		return l.Wait(cluster, js.Nodes())
 	}
+	m.Price = l.Price
 	m.CanRun = func(cluster string, js jobspec.Jobspec) (bool, string) {
 		return l.CanRun(cluster, js.Duration())
 	}

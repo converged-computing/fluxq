@@ -66,7 +66,13 @@ type Scenario struct {
 	Drain Duration `json:"drain,omitempty"`
 	// Tick is the agents' heartbeat interval, and the step of the clock.
 	// Default: 30s.
-	Tick     Duration     `json:"tick,omitempty"`
+	Tick Duration `json:"tick,omitempty"`
+	// Scorer is how the control plane chooses between the sites a job could
+	// run on, as `fluxq serve --scorer`: "default", or "cost" with
+	// WaitValuePerHour as its --wait-value.
+	Scorer           string  `json:"scorer,omitempty"`
+	WaitValuePerHour float64 `json:"wait_value_per_hour,omitempty"`
+
 	Sites    []SiteSpec   `json:"sites"`
 	Workload WorkloadSpec `json:"workload"`
 }
@@ -83,8 +89,9 @@ type SiteSpec struct {
 	Kind         string `json:"kind"`
 	Nodes        int    `json:"nodes"` // a queue site's size; an on-demand site's quota
 	CoresPerNode int    `json:"cores_per_node"`
-	// PricePerNodeHour is what our work is charged here, for the report.
-	// The control plane is not told it.
+	// PricePerNodeHour is what our work is charged here. It adds up the
+	// cost in the report, and when it is not 0 the site's agent tells it to
+	// the control plane, as the agent option of the same name does.
 	PricePerNodeHour float64 `json:"price_per_node_hour,omitempty"`
 
 	// The agent's options, as in agent.yaml.
@@ -193,6 +200,21 @@ func (sc *Scenario) check() error {
 	}
 	if sc.Drain == 0 {
 		sc.Drain = Duration(7 * 24 * time.Hour)
+	}
+	switch sc.Scorer {
+	case "":
+		sc.Scorer = "default"
+		fallthrough
+	case "default":
+		if sc.WaitValuePerHour != 0 {
+			return errors.New("wait_value_per_hour is for scorer: cost")
+		}
+	case "cost":
+		if sc.WaitValuePerHour < 0 {
+			return errors.New("wait_value_per_hour cannot be negative")
+		}
+	default:
+		return fmt.Errorf("scorer %q (want default or cost)", sc.Scorer)
 	}
 	if len(sc.Sites) == 0 {
 		return errors.New("no sites")

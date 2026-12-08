@@ -120,6 +120,11 @@ type Heartbeat struct {
 	// (`fluxq agent pause`). The agent still reports, and still obeys a
 	// cancel; the control plane stops offering to it until this clears.
 	Paused bool `json:"paused,omitempty"`
+	// PricePerNodeHour is what the site says one of its nodes costs the
+	// user for an hour, in whatever unit the user counts cost in. Absent
+	// when the site has not said. It is the site's statement, like its wait
+	// estimate, and is used only to choose between sites.
+	PricePerNodeHour *float64 `json:"price_per_node_hour,omitempty"`
 }
 
 // Slice is the user's view of the site's resources. Graph is omitted when the

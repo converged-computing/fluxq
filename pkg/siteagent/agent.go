@@ -176,6 +176,9 @@ type Agent struct {
 	// sit unstarted in the shared queue before the agent removes it and hands
 	// it back to the control plane to be placed somewhere else.
 	ReturnAfter time.Duration
+	// Price, when set, is what the site tells the control plane one of its
+	// nodes costs the user for an hour. Nil says nothing.
+	Price *float64
 
 	key   ed25519.PrivateKey
 	keyID string
@@ -643,6 +646,10 @@ func (a *Agent) heartbeat() (protocol.Heartbeat, error) {
 		}
 		sum := sha256.Sum256(blob)
 		a.sliceHash, a.sliceJSON, a.sliceGraph = hex.EncodeToString(sum[:]), blob, g
+	}
+	if a.Price != nil {
+		price := *a.Price
+		hb.PricePerNodeHour = &price
 	}
 	hb.Slice = protocol.Slice{Format: "jgf", Hash: a.sliceHash}
 	if a.sliceHash != "" && a.sliceHash != a.sliceKnown {

@@ -27,6 +27,7 @@ func usage() {
 server:
   fluxq serve [--queue memory|sqlite|postgres] [--dsn DSN] [--addr :8080] [--fleet DIR]
               [--matcher sim|fluxion|foldmatch] [--feasibility matchbox|...]   # match engines
+              [--scorer default|cost] [--wait-value N]                         # choosing between sites: fit and wait, or price against waiting
               [--heartbeat 15s] [--offline-after D] [--lost-after D]           # site agents: pull interval, and how long silence is tolerated
 
 clusters (edits need --secret / $FLUXQ_SECRET):

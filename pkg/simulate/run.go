@@ -32,7 +32,7 @@ import (
 type Options struct {
 	// Matcher is the match engine. Nil is the pure-Go one.
 	Matcher matcher.Matcher
-	// Scorer ranks the sites a job could go to. Nil is fluxq's default.
+	// Scorer ranks the sites a job could go to. Nil is the scenario's.
 	Scorer score.Scorer
 	// Logger receives the control plane's and the agents' log lines, which
 	// are many. Nil discards them.
@@ -100,8 +100,12 @@ func Run(sc Scenario, opt Options) (*Result, error) {
 	if engine == nil {
 		engine = matcher.NewSim(nil)
 	}
+	scorer := opt.Scorer
+	if scorer == nil && sc.Scorer == "cost" {
+		scorer = score.Cost{WaitValuePerHour: sc.WaitValuePerHour}
+	}
 	m := &manager.Manager{Fleet: graph.NewFleet(), Queue: queue.NewMemory(), Matcher: engine,
-		Policy: policy.Backfill{Depth: 1}, Scorer: opt.Scorer, Trans: transform.Stub{},
+		Policy: policy.Backfill{Depth: 1}, Scorer: scorer, Trans: transform.Stub{},
 		Drivers: cluster.NewEmulatedRegistry(cluster.EmulatorConfig{}), Logger: logger, Now: clock}
 	link := agentlink.New(agentlink.NewMemory(), agentlink.Config{HeartbeatInterval: sc.Tick.D()})
 	link.Now = clock
@@ -159,7 +163,11 @@ func Run(sc Scenario, opt Options) (*Result, error) {
 			return nil, fmt.Errorf("site %s: %w", spec.Name, err)
 		}
 		s.agent.Now, s.agent.Transport = clock, direct{link}
-		resolved := siteagent.Resolved{Wait: spec.Wait, DeclineOverWait: spec.DeclineOverWait.D(), ReturnAfter: spec.ReturnAfter.D()}
+		resolved := siteagent.Resolved{Wait: spec.Wait, DeclineOverWait: spec.DeclineOverWait.D(), ReturnAfter: spec.ReturnAfter.D(),
+			PricePerNodeHour: -1}
+		if spec.PricePerNodeHour > 0 {
+			resolved.PricePerNodeHour = spec.PricePerNodeHour
+		}
 		if err := resolved.Apply(s.agent); err != nil {
 			return nil, fmt.Errorf("site %s: %w", spec.Name, err)
 		}

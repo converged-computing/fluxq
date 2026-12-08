@@ -51,6 +51,9 @@ type Manager struct {
 	// Wait (optional) is how long the cluster itself says this job would
 	// wait in its queue, in seconds, when it has said.
 	Wait func(cluster string, js jobspec.Jobspec) (seconds int, known bool)
+	// Price (optional) is what the cluster itself says one of its nodes
+	// costs for an hour, when it has said.
+	Price func(cluster string) (perNodeHour float64, known bool)
 	// CanRun, when set, is asked whether this particular job may be put on a
 	// cluster that is otherwise placeable. An allocation that ends before the
 	// job would is the case it exists for.
@@ -534,6 +537,11 @@ func (m *Manager) evaluate(js jobspec.Jobspec) []matcher.Candidate {
 		if m.Wait != nil && cands[i].Feasible {
 			if s, known := m.Wait(cands[i].Cluster, js); known {
 				cands[i].EstWaitS = &s
+			}
+		}
+		if m.Price != nil && cands[i].Feasible {
+			if p, known := m.Price(cands[i].Cluster); known {
+				cands[i].PricePerNodeHour = &p
 			}
 		}
 	}

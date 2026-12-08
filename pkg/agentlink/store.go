@@ -46,6 +46,9 @@ type Agent struct {
 	AsOf       time.Time // newest heartbeat, by the agent's clock
 	Limits     protocol.Limits
 	ETABuckets []protocol.ETABucket `json:",omitempty"`
+	// Price is what the agent last said a node costs for an hour; nil when
+	// it has not said.
+	Price *float64 `json:",omitempty"`
 	// Paused is what the agent last said: the site has asked it to take no
 	// new work for now.
 	Paused bool `json:",omitempty"`

@@ -412,7 +412,8 @@ func TestTheScenarioInTheGuideLoads(t *testing.T) {
 	// Every key a scenario can have is in it.
 	for _, key := range []string{"seed", "duration", "drain", "tick", "sites", "workload", "name", "kind", "nodes", "cores_per_node",
 		"price_per_node_hour", "wait", "decline_over_wait", "return_after", "scheduler", "background", "startup", "capacity",
-		"give_up_after", "retry_after", "outages", "from", "to", "every", "runtime", "limit_factor", "count", "max_attempts"} {
+		"give_up_after", "retry_after", "outages", "from", "to", "every", "runtime", "limit_factor", "count", "max_attempts",
+		"scorer", "wait_value_per_hour"} {
 		if !strings.Contains(body, key+":") {
 			t.Errorf("the guide's scenario has no %s", key)
 		}
@@ -420,4 +421,47 @@ func TestTheScenarioInTheGuideLoads(t *testing.T) {
 	if !strings.Contains(string(guide), "swf:") || !strings.Contains(string(guide), "swf_cores_per_node:") {
 		t.Error("the guide does not show a trace")
 	}
+}
+
+// The one knob of the cost scorer, through the whole system: a free cluster
+// with a queue beside a cloud that is priced and has none. When waiting is
+// worth nothing every job takes the free cluster; when an hour is worth far
+// more than the cloud charges, the jobs that would have waited go to the
+// cloud instead, wait less, and cost more.
+func TestTheValueOfWaitingMovesWorkToTheCloud(t *testing.T) {
+	run := func(value string) Summary {
+		t.Helper()
+		sc := scenario(t, `
+seed: 11
+duration: 6h
+scorer: cost
+wait_value_per_hour: `+value+`
+sites:
+  - name: hpc
+    kind: queue
+    nodes: 16
+    background: {every: 4m, nodes: [2, 4, 8], runtime: 40m, limit_factor: 2}
+  - {name: cloud, kind: on-demand, nodes: 256, price_per_node_hour: 2, startup: 1m}
+workload: {every: 5m, nodes: [1, 2], runtime: 15m}
+`)
+		res, err := Run(sc, Options{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.Summary.Completed != res.Summary.Jobs || res.Summary.Jobs < 40 {
+			t.Fatalf("value %s: %+v", value, res.Summary)
+		}
+		return res.Summary
+	}
+	patient, hurried := run("0"), run("1000")
+	if patient.Sites[1].Ran != 0 || patient.Cost != 0 {
+		t.Errorf("waiting worth nothing: %d jobs ran on the cloud, cost %v", patient.Sites[1].Ran, patient.Cost)
+	}
+	if hurried.Sites[1].Ran < hurried.Jobs/2 || hurried.Cost <= 0 {
+		t.Errorf("waiting worth a great deal: only %d of %d jobs ran on the cloud (cost %v)", hurried.Sites[1].Ran, hurried.Jobs, hurried.Cost)
+	}
+	if hurried.Wait.Mean >= patient.Wait.Mean/4 {
+		t.Errorf("mean wait: %v s when hurried, %v s when patient", hurried.Wait.Mean, patient.Wait.Mean)
+	}
+	t.Logf("patient: wait %.0fs cost %.0f; hurried: wait %.0fs cost %.0f", patient.Wait.Mean, patient.Cost, hurried.Wait.Mean, hurried.Cost)
 }

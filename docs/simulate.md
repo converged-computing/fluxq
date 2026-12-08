@@ -87,13 +87,15 @@ seed: 1            # the same seed gives the same result, to the byte
 duration: 12h      # work arrives for this long ...
 drain: 168h        # ... and the run may go on this much longer to finish it (default 7 days)
 tick: 30s          # the agents' heartbeat interval, and the step of the clock (default 30s)
+scorer: default    # how sites are chosen, as `fluxq serve --scorer`: default | cost
+wait_value_per_hour: 0   # with scorer: cost, what an hour of starting sooner is worth (its --wait-value)
 
 sites:
   - name: hpc
     kind: queue
     nodes: 64
     cores_per_node: 32
-    price_per_node_hour: 0     # what our work is charged here, for the report
+    price_per_node_hour: 0     # what our work is charged here; above 0, the agent tells the control plane
     scheduler: easy            # easy (default) | fcfs
     background:                # other users' jobs; leave out for an empty cluster
       every: 5m                # mean time between arrivals
@@ -182,10 +184,10 @@ done
   partitions are not modelled.
 - **What a real cloud does.** Capacity is a probability and a list of
   outages that the scenario states. It is not a model of any provider.
-- **What the control plane knows about price.** It knows nothing: the price
-  in a scenario is only used to add up the cost in the report. Sites are
-  chosen by what the control plane is told today, which is feasibility, fit
-  and each site's estimate of the wait.
+- **What a job is worth.** With `scorer: cost` a site's price is weighed
+  against its wait by one number, what an hour of starting sooner is worth,
+  the same for every job. Real work has deadlines and budgets that differ
+  from job to job.
 
 What it does tell you is how fluxq itself behaves, given sites and work that
 behave as the scenario says.

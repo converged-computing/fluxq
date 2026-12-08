@@ -87,6 +87,14 @@ in front of it and edit the value:
 # Flag: --return-after
 #return_after: 0s
 
+# What one node here costs you for an hour, in whatever unit you count cost
+# in (dollars for a cloud; 0 for a cluster where your time is already
+# granted). It is told to the control plane, which can weigh it against how
+# long a job would wait when choosing between sites (fluxq serve --scorer
+# cost). -1 says nothing about price.
+# Flag: --price
+#price_per_node_hour: -1
+
 # Only for a site enrolled with --manager kubernetes. Ignored otherwise.
 #kubernetes:
 #  # The kubeconfig file and the context in it to use. Empty is kubectl's

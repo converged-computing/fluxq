@@ -645,6 +645,50 @@ Every job completed in every run. Two things these show:
    nodes, which between a cluster and a cloud quota is arbitrary. This is
    the case for step 4 below.
 
+### Price against waiting [built 2026-12-08; first curve run in simulation]
+
+- A site may state what one of its nodes costs the user for an hour
+  (`price_per_node_hour` in `agent.yaml`, `agent run --price`). It rides on
+  the heartbeat like the wait estimate, is bounded by the link, and is
+  shown by `fluxq satisfy`. Absent means "not said"; 0 is a price (time
+  already granted). An allocation the agent holds counts as paid for.
+- `fluxq serve --scorer cost --wait-value V` chooses by it. For each site
+  that could run the job: price x nodes x the hours the job asks for, plus
+  the site's estimated wait in hours x V. Least sum wins. V is the one
+  knob: what an hour of starting sooner is worth, in the unit sites price
+  in. A site that states no price is taken to cost nothing.
+- The default scorer is unchanged and ignores price.
+
+First decision curve **[run; simulation]**: the example scenario, cloud
+capacity 1, no outage; the cluster free, the cloud at 1.50 a node-hour;
+about 253 jobs; three seeds each.
+
+| an hour of waiting is worth | ran on the cloud | mean wait | cost |
+|---|---|---|---|
+| 0 | 0% | 67 to 84 min | 0 |
+| 0.5 | 62 to 64% | 21 to 35 min | 95 to 127 |
+| 1 | 74 to 77% | 13 to 18 min | 167 to 203 |
+| 2 | 82 to 86% | 7 to 9 min | 241 to 310 |
+| 3 | 83 to 90% | 4.6 to 5.0 min | 260 to 365 |
+| 5 | 87 to 92% | 3.3 to 3.7 min | 315 to 391 |
+| 8 | 85 to 93% | 2.5 to 2.8 min | 346 to 441 |
+| 20 | 84 to 92% | 2.2 to 2.4 min | 363 to 473 |
+| 200 | 84 to 93% | 2.2 to 2.3 min | 377 to 485 |
+
+The curve has a knee: between 0 and about 3 the mean wait falls from over
+an hour to five minutes; past about 8 nothing changes, because every job
+that would wait at all is already on the cloud (the rest start at once on
+the cluster for nothing). Caveats to carry into the paper:
+
+- The choice is made on the site's *estimate* of the wait, which for a
+  queue site is first come first served on time limits and here over-states
+  the wait (limits are three times run times, and the scheduler backfills).
+  So at 0.5 more work goes to the cloud than a perfect estimate would send.
+  Running the same sweep with `wait: windowed` on the cluster would show
+  how much of the curve is the estimate's error. **[open]**
+- One value for every job. Real jobs differ in what their time is worth.
+- The job is costed at the hours it *asks for*, not what it will use.
+
 ### Plan agreed 2026-12-08 (vsoch: "I agree with your steps and order")
 
 1. Merge the wait-aware PR. **[done]**
@@ -655,7 +699,9 @@ Every job completed in every run. Two things these show:
    instances and runs the work, cancel deletes them; `policy.json` bounds
    price, spend and instance families. Developed against the simulator.
 4. Price reported by the site and a "value of an hour of waiting" knob in
-   the scorer; sweep it over the job-shape corpus for decision curves.
+   the scorer **[built, above; done before step 3, which waits on how a
+   job is to be run on cloud instances]**; sweep it over the job-shape
+   corpus for decision curves **[open: needs the corpus as a workload]**.
 5. A real packing study: the same application at the same total cores on
    different instance shapes, measuring provisioning time, cost and a small
    performance signal. **Changed 2026-12-08 (vsoch):** on AWS, which is
@@ -704,3 +750,4 @@ Every job completed in every run. Two things these show:
 | 2026-12-08 | A job waiting on a not-now does not block the queue behind it | one site's "not now" to one job must not stall every other |
 | 2026-12-08 | Experiments at scale run in a simulator that uses the real control plane and agents; it is never used as a test | repeatable and free, without testing against a stand-in |
 | 2026-12-08 | The packing study runs on AWS with a small Google Cloud arm, not Oxide first | vsoch's access and funding; two clouds strengthen it |
+| 2026-12-08 | Price is the site's statement, like its wait; one number weighs it against waiting | the site knows what it charges; the owner knows what their time is worth |

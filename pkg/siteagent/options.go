@@ -25,11 +25,12 @@ func OptionsPath(dir string) string { return filepath.Join(dir, "agent.yaml") }
 
 // Options are the choices in the file. A nil field was not set there.
 type Options struct {
-	LongPoll        *bool              `json:"long_poll,omitempty"`
-	Wait            *string            `json:"wait,omitempty"`
-	DeclineOverWait *string            `json:"decline_over_wait,omitempty"`
-	ReturnAfter     *string            `json:"return_after,omitempty"`
-	Kubernetes      *KubernetesOptions `json:"kubernetes,omitempty"`
+	LongPoll         *bool              `json:"long_poll,omitempty"`
+	Wait             *string            `json:"wait,omitempty"`
+	DeclineOverWait  *string            `json:"decline_over_wait,omitempty"`
+	ReturnAfter      *string            `json:"return_after,omitempty"`
+	PricePerNodeHour *float64           `json:"price_per_node_hour,omitempty"`
+	Kubernetes       *KubernetesOptions `json:"kubernetes,omitempty"`
 }
 
 // KubernetesOptions are read only by an agent whose site is Kubernetes.
@@ -87,6 +88,14 @@ const OptionsTemplate = `# Options for this site's agent: how ` + "`fluxq agent 
 # Flag: --return-after
 #return_after: 0s
 
+# What one node here costs you for an hour, in whatever unit you count cost
+# in (dollars for a cloud; 0 for a cluster where your time is already
+# granted). It is told to the control plane, which can weigh it against how
+# long a job would wait when choosing between sites (fluxq serve --scorer
+# cost). -1 says nothing about price.
+# Flag: --price
+#price_per_node_hour: -1
+
 # Only for a site enrolled with --manager kubernetes. Ignored otherwise.
 #kubernetes:
 #  # The kubeconfig file and the context in it to use. Empty is kubectl's
@@ -130,14 +139,25 @@ type Resolved struct {
 	Wait            string
 	DeclineOverWait time.Duration
 	ReturnAfter     time.Duration
-	Kubernetes      KubernetesOptions
+	// PricePerNodeHour is negative when the site says nothing about price.
+	PricePerNodeHour float64
+	Kubernetes       KubernetesOptions
 }
 
 // Resolve fills in the defaults and checks the values.
 func (o Options) Resolve() (Resolved, error) { return o.resolve() }
 
 func (o Options) resolve() (Resolved, error) {
-	r := Resolved{Wait: "fcfs", Kubernetes: KubernetesOptions{Namespace: "default"}}
+	r := Resolved{Wait: "fcfs", PricePerNodeHour: -1, Kubernetes: KubernetesOptions{Namespace: "default"}}
+	if p := o.PricePerNodeHour; p != nil {
+		switch {
+		case *p == -1:
+		case *p < 0 || *p > 1e9:
+			return r, errors.New("price_per_node_hour must be 0 or more (or -1 to say nothing)")
+		default:
+			r.PricePerNodeHour = *p
+		}
+	}
 	if o.LongPoll != nil {
 		r.LongPoll = *o.LongPoll
 	}
@@ -203,6 +223,11 @@ func (r Resolved) Apply(a *Agent) error {
 	a.Config.LongPoll = a.Config.LongPoll || r.LongPoll
 	a.Estimator = est
 	a.ReturnAfter = r.ReturnAfter
+	a.Price = nil
+	if r.PricePerNodeHour >= 0 {
+		price := r.PricePerNodeHour
+		a.Price = &price
+	}
 	a.Decider = nil
 	if r.DeclineOverWait > 0 {
 		a.Decider = DeclineOverWait{MaxWaitS: int(r.DeclineOverWait / time.Second)}

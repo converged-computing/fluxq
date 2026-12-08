@@ -224,9 +224,10 @@ func runAgent(args []string) error {
 		waitEst := fs.String("wait", "", "how the site estimates a new job's wait: fcfs | windowed (overrides the options file)")
 		declineOver := fs.Duration("decline-over-wait", 0, "turn away work that would wait in the shared queue longer than this; 0 takes all that policy allows (overrides the options file)")
 		returnAfter := fs.Duration("return-after", 0, "hand back work that has not started after this long in the shared queue, to be placed elsewhere; 0 leaves it queued (overrides the options file)")
+		price := fs.Float64("price", -1, "what one node here costs you for an hour, told to the control plane; -1 says nothing (overrides the options file)")
 		_ = fs.Parse(args[1:])
 		if *dir == "" {
-			return fmt.Errorf("usage: fluxq agent run --dir D [--once] [--config FILE] [--long-poll] [--wait fcfs|windowed] [--decline-over-wait 30m] [--return-after 2h]")
+			return fmt.Errorf("usage: fluxq agent run --dir D [--once] [--config FILE] [--long-poll] [--wait fcfs|windowed] [--decline-over-wait 30m] [--return-after 2h] [--price 1.50]")
 		}
 		path := *config
 		if path == "" {
@@ -251,6 +252,8 @@ func runAgent(args []string) error {
 			case "return-after":
 				text := returnAfter.String()
 				opt.ReturnAfter = &text
+			case "price":
+				opt.PricePerNodeHour = price
 			}
 		})
 		resolved, err := opt.Resolve()
@@ -431,6 +434,7 @@ func runAgent(args []string) error {
 		fmt.Printf("wait:               %s\n", r.Wait)
 		fmt.Printf("decline_over_wait:  %s\n", r.DeclineOverWait)
 		fmt.Printf("return_after:       %s\n", r.ReturnAfter)
+		fmt.Printf("price_per_node_hour: %v\n", r.PricePerNodeHour)
 		if cfg.Manager == "kubernetes" {
 			k := r.Kubernetes
 			fmt.Printf("kubernetes:         namespace=%q context=%q kubeconfig=%q image=%q\n", k.Namespace, k.Context, k.Kubeconfig, k.Image)

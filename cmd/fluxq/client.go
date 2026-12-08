@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -427,6 +428,7 @@ func runSatisfy(args []string) error {
 		Score     float64  `json:"score"`
 		Offline   string   `json:"offline"`
 		EstWaitS  *int     `json:"est_wait_s"`
+		Price     *float64 `json:"price_per_node_hour"`
 	}
 	if err := json.Unmarshal(out, &cands); err != nil {
 		return err
@@ -435,20 +437,25 @@ func runSatisfy(args []string) error {
 		fmt.Println("(no feasible clusters)")
 		return nil
 	}
-	// WAIT is the site's own estimate of how long the job would queue there.
-	fmt.Printf("%-16s %-7s %-8s %-6s %-8s %s\n", "CLUSTER", "SCORE", "FREE-NOW", "FREE", "WAIT", "MATCHED")
+	// WAIT is the site's own estimate of how long the job would queue there,
+	// and PRICE what it says a node costs for an hour.
+	fmt.Printf("%-16s %-7s %-8s %-6s %-8s %-7s %s\n", "CLUSTER", "SCORE", "FREE-NOW", "FREE", "WAIT", "PRICE", "MATCHED")
 	for _, c := range cands {
 		if c.Offline != "" {
 			// Could run there, but nothing can be sent now; what it last
 			// reported is not shown as if it were current.
-			fmt.Printf("%-16s %-7s %-8s %-6s %-8s %s\n", c.Cluster, "-", "-", "-", "-", c.Offline)
+			fmt.Printf("%-16s %-7s %-8s %-6s %-8s %-7s %s\n", c.Cluster, "-", "-", "-", "-", "-", c.Offline)
 			continue
 		}
 		wait := "-"
 		if c.EstWaitS != nil {
 			wait = (time.Duration(*c.EstWaitS) * time.Second).String()
 		}
-		fmt.Printf("%-16s %-7.2f %-8v %-6d %-8s %s\n", c.Cluster, c.Score, c.FreeNow, c.FreeNodes, wait, strings.Join(c.Matched, ","))
+		price := "-"
+		if c.Price != nil {
+			price = strconv.FormatFloat(*c.Price, 'f', -1, 64)
+		}
+		fmt.Printf("%-16s %-7.2f %-8v %-6d %-8s %-7s %s\n", c.Cluster, c.Score, c.FreeNow, c.FreeNodes, wait, price, strings.Join(c.Matched, ","))
 	}
 	return nil
 }

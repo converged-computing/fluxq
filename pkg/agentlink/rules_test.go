@@ -836,3 +836,47 @@ func TestNotNowIsNotARefusal(t *testing.T) {
 		t.Error("an offer that expired unanswered was treated as \"not now\"")
 	}
 }
+
+// A site's price is its own statement, read back as it was said, and bounded
+// like everything else an agent reports.
+func TestPriceIsReadFromWhatTheSiteReported(t *testing.T) {
+	c := &clock{time.Now()}
+	l := New(NewMemory(), Config{})
+	l.Now = c.now
+	hooked(l)
+	hazel := join(t, l, "hazel")
+	report(t, l, c, hazel, "hazel", 2)
+	if _, known := l.Price("hazel"); known {
+		t.Error("a site that has said nothing has a price")
+	}
+	if _, known := l.Price("nowhere"); known {
+		t.Error("a cluster with no agent has a price")
+	}
+	say := func(p *float64) {
+		t.Helper()
+		if _, err := l.Sync(hazel, beat(t, c, hazel, protocol.Heartbeat{PricePerNodeHour: p}), 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	price := func(v float64) *float64 { return &v }
+	say(price(1.5))
+	if p, known := l.Price("hazel"); !known || p != 1.5 {
+		t.Errorf("price %v %v, want 1.5", p, known)
+	}
+	say(price(0)) // free is a price
+	if p, known := l.Price("hazel"); !known || p != 0 {
+		t.Errorf("price %v %v, want 0 and known", p, known)
+	}
+	for _, bad := range []float64{-1, 1e12} {
+		say(price(1))
+		say(price(bad))
+		if _, known := l.Price("hazel"); known {
+			t.Errorf("a price of %v was believed", bad)
+		}
+	}
+	say(price(2))
+	say(nil) // it stopped saying
+	if _, known := l.Price("hazel"); known {
+		t.Error("a price the site no longer states was kept")
+	}
+}

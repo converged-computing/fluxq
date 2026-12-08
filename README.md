@@ -232,7 +232,7 @@ Every agent command, and where it is run:
 | `fluxq agents` | your machine | enrolled agents, their allocations, `ok` or why not |
 | `fluxq agent revoke --id A` | your machine | cuts an agent off; its work is planned again |
 | `FLUXQ_ENROLL_TOKEN=T fluxq agent init --dir D --principal PUB [--cluster NAME]` | the site | spends the token, makes the agent key, writes `policy.json` |
-| `fluxq agent run --dir D [--once] [--config FILE] [--long-poll] [--wait fcfs\|windowed] [--decline-over-wait 30m] [--return-after 2h]` | the site | pulls offers, submits to the site's scheduler as you, reports back; the last three choose how the site estimates its wait, whether it turns work away, and whether it hands back work that does not start (below) |
+| `fluxq agent run --dir D [--once] [--config FILE] [--long-poll] [--wait fcfs\|windowed] [--decline-over-wait 30m] [--return-after 2h] [--price 1.50]` | the site | pulls offers, submits to the site's scheduler as you, reports back; the last three choose how the site estimates its wait, whether it turns work away, and whether it hands back work that does not start (below) |
 | `fluxq agent options --dir D` | the site | the options in effect; writes the commented `agent.yaml` template if there is none |
 | `fluxq agent pause --dir D [--reason WHY]` | the site | the running agent takes no new work from its next pull on; jobs already there keep running and are still reported, and a job that was on its way waits for the site |
 | `fluxq agent resume --dir D` | the site | the agent takes work again |
@@ -449,6 +449,27 @@ the score: a long queue outweighs a better fit, a few seconds does not, and no
 wait outweighs a subsystem the job asked for. An allocation you hold that is
 free now still comes first.
 
+### Choosing between sites: price against waiting
+
+A site may also say what one of its nodes costs you for an hour
+(`price_per_node_hour` in its options, or `agent run --price 1.50`): dollars
+for a cloud, 0 for a cluster where your time is already granted. `fluxq
+satisfy` shows it beside the wait.
+
+By default the price is only shown. Start the control plane with `--scorer
+cost` and it decides by it: for each site that could run a job it adds what
+the site would charge (price x nodes x the hours the job asks for) to what
+the waiting costs you (the site's estimate of the wait x `--wait-value`),
+and sends the job where the sum is least.
+
+```sh
+fluxq serve ... --scorer cost --wait-value 20   # an hour of starting sooner is worth 20
+```
+
+`--wait-value` is the one knob. At 0 the cheapest site wins however long its
+queue; as it grows, paying to start sooner wins for more and more jobs. A
+site that states no price is taken to cost nothing.
+
 ### The agent's options file
 
 [docs/agent.md](docs/agent.md) is the short guide to starting an agent, with
@@ -468,6 +489,7 @@ not silently ignored.
 #wait: fcfs
 #decline_over_wait: 0s
 #return_after: 0s
+#price_per_node_hour: -1
 #kubernetes:
 #  kubeconfig: ""
 #  context: ""

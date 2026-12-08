@@ -55,8 +55,11 @@ type Candidate struct {
 	// EstWaitS is how long the cluster itself says this job would wait in
 	// its queue before starting, in seconds. Nil when it has not said: a
 	// cluster with no agent, or an allocation, where FreeNow is exact.
-	EstWaitS *int    `json:"est_wait_s,omitempty"`
-	Score    float64 `json:"score"`
+	EstWaitS *int `json:"est_wait_s,omitempty"`
+	// PricePerNodeHour is what the cluster itself says one of its nodes
+	// costs for an hour. Nil when it has not said.
+	PricePerNodeHour *float64 `json:"price_per_node_hour,omitempty"`
+	Score            float64  `json:"score"`
 }
 
 // The match seam is split along the line between what the control plane can

@@ -351,11 +351,32 @@ func (l *Link) route(cluster string) (a Agent, target string, al *allocation, ok
 	return a, protocol.TargetShared, nil, ok
 }
 
-// Bounds on what an agent may say about its queue.
+// Bounds on what an agent may say about its queue and its price. A price
+// outside them is treated as not said.
 const (
 	maxWaitS     = 30 * 24 * 3600
 	maxWaitNodes = 1 << 24
+	maxPrice     = 1e9
 )
+
+// Price is what the site last said one of its nodes costs for an hour. It is
+// unknown for a cluster with no agent and for a site that has not said. An
+// allocation the agent holds is already paid for: sending a job into it
+// costs nothing more.
+func (l *Link) Price(cluster string) (perNodeHour float64, known bool) {
+	l.mu.Lock()
+	a, _, al, ok := l.route(cluster)
+	l.mu.Unlock()
+	switch {
+	case !ok:
+		return 0, false
+	case al != nil:
+		return 0, true
+	case a.Price == nil:
+		return 0, false
+	}
+	return *a.Price, true
+}
 
 // Wait is how long the site last said a job of this many nodes would wait in
 // its queue, in seconds. It is the site's own estimate (see siteagent's
@@ -683,6 +704,11 @@ func (l *Link) applyHeartbeat(a *Agent, env protocol.Envelope) error {
 		b.EstWaitS = min(max(b.EstWaitS, 0), maxWaitS)
 	}
 	a.ETABuckets = hb.ETABuckets
+	a.Price = nil
+	if p := hb.PricePerNodeHour; p != nil && *p >= 0 && *p <= maxPrice {
+		price := *p
+		a.Price = &price
+	}
 	if err := l.applyOwned(a, hb.Owned); err != nil {
 		return err
 	}

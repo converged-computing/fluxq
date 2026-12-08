@@ -36,6 +36,7 @@ import (
 	"github.com/converged-computing/fluxq/pkg/policy"
 	"github.com/converged-computing/fluxq/pkg/protocol"
 	"github.com/converged-computing/fluxq/pkg/queue"
+	"github.com/converged-computing/fluxq/pkg/score"
 	"github.com/converged-computing/fluxq/pkg/siteagent"
 	"github.com/converged-computing/fluxq/pkg/transform"
 )
@@ -1442,4 +1443,36 @@ func TestSiteDeclinesWorkThatWouldWaitTooLong(t *testing.T) {
 		t.Fatalf("the job at birch ended %s", res)
 	}
 	r.inst.Flux("cancel", "--all")
+}
+
+// A site may say what a node costs. It is the site's statement, made in its
+// options, carried on its heartbeat, and shown beside its wait when the
+// control plane is asked where a job could go.
+func TestSiteStatesItsPrice(t *testing.T) {
+	r := newRig(t)
+	r.pull()
+	spec := mustSpec(t, jobJSON(1, 60, "hostname"))
+	if c := r.m.Satisfy(spec); len(c) != 1 || c[0].PricePerNodeHour != nil {
+		t.Fatalf("a site that has said nothing about price: %+v", c)
+	}
+	price := 1.5
+	r.agent.Price = &price
+	r.advance(time.Second) // a heartbeat no newer than the last is not read
+	r.pull()
+	c := r.m.Satisfy(spec)
+	if len(c) != 1 || c[0].PricePerNodeHour == nil || *c[0].PricePerNodeHour != 1.5 {
+		t.Fatalf("after the site stated 1.5: %+v", c)
+	}
+	// With the cost scorer the price is what the site scores: one node for
+	// a minute at 1.5 an hour, and no wait.
+	r.m.Scorer = score.Cost{WaitValuePerHour: 10}
+	if c := r.m.Satisfy(spec); c[0].Score != -1.5/60 {
+		t.Errorf("score %v, want %v", c[0].Score, -1.5/60)
+	}
+	r.agent.Price = nil
+	r.advance(time.Second)
+	r.pull()
+	if c := r.m.Satisfy(spec); c[0].PricePerNodeHour != nil {
+		t.Errorf("a price the site stopped stating is still shown: %v", *c[0].PricePerNodeHour)
+	}
 }

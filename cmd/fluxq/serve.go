@@ -3,8 +3,10 @@ package main
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"flag"
 	"fmt"
+	"github.com/converged-computing/fluxq/pkg/score"
 	"log"
 	"net"
 	"net/http"
@@ -57,6 +59,8 @@ func serve(args []string, done <-chan struct{}) error {
 	lostAfter := fs.Duration("lost-after", 0, "a site agent silent this long has lost its jobs: they are planned again, and cancelled at the site if it returns (default 8 heartbeats)")
 	matcherKind := fs.String("matcher", "", "engine that allocates on clusters we own: "+engineHelp+" (default: fluxion when compiled in, else sim)")
 	feasibilityKind := fs.String("feasibility", "", "engine that decides where a job could run, when it should differ from --matcher: matchbox[:quotient|twostage|exhaustive] | "+engineHelp)
+	scorerKind := fs.String("scorer", "default", "how to choose between the clusters a job could run on: default (fit, then the shorter wait) | cost (least price plus the cost of waiting; see --wait-value)")
+	waitValue := fs.Float64("wait-value", 0, "with --scorer cost: what an hour of a job starting sooner is worth, in the unit sites price in. 0 always takes the cheapest site")
 	dev := fs.Bool("dev", false, "dev/demo mode: dispatch every registered cluster through the emulator (no real backend, token, or cluster needed)")
 	_ = fs.Parse(args)
 	if err := checkAddresses(*addr, *publicURL); err != nil {
@@ -147,7 +151,23 @@ func serve(args []string, done <-chan struct{}) error {
 	if err != nil {
 		return err
 	}
+	var scorer score.Scorer
+	switch *scorerKind {
+	case "default":
+		if *waitValue != 0 {
+			return errors.New("--wait-value is for --scorer cost")
+		}
+	case "cost":
+		if *waitValue < 0 {
+			return errors.New("--wait-value cannot be negative")
+		}
+		scorer = score.Cost{WaitValuePerHour: *waitValue}
+		logger.Printf("scorer: cost (an hour of waiting is worth %g)", *waitValue)
+	default:
+		return fmt.Errorf("--scorer %q (want default or cost)", *scorerKind)
+	}
 	m := &manager.Manager{
+		Scorer:      scorer,
 		Fleet:       graph.NewFleet(), // start EMPTY; clusters register at runtime
 		Queue:       q,
 		Matcher:     engine,

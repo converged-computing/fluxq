@@ -100,8 +100,8 @@ func TestOptionsAreReadStrictly(t *testing.T) {
 		}
 		return o.Resolve()
 	}
-	r, err := load("long_poll: true\nwait: windowed\ndecline_over_wait: 45m\nreturn_after: 2h\nkubernetes:\n  namespace: work\n  image: busybox:1.36\n")
-	want := Resolved{LongPoll: true, Wait: "windowed", DeclineOverWait: 45 * time.Minute, ReturnAfter: 2 * time.Hour,
+	r, err := load("long_poll: true\nwait: windowed\ndecline_over_wait: 45m\nreturn_after: 2h\nprice_per_node_hour: 1.5\nkubernetes:\n  namespace: work\n  image: busybox:1.36\n")
+	want := Resolved{LongPoll: true, Wait: "windowed", DeclineOverWait: 45 * time.Minute, ReturnAfter: 2 * time.Hour, PricePerNodeHour: 1.5,
 		Kubernetes: KubernetesOptions{Namespace: "work", Image: "busybox:1.36"}}
 	if err != nil || !reflect.DeepEqual(r, want) {
 		t.Errorf("a full file: %+v %v", r, err)
@@ -121,6 +121,8 @@ func TestOptionsAreReadStrictly(t *testing.T) {
 		"a negative wait":              "decline_over_wait: -5m\n",
 		"a limit that is not a time":   "return_after: later\n",
 		"a negative limit":             "return_after: -1h\n",
+		"a negative price":             "price_per_node_hour: -3\n",
+		"a price that is not a number": "price_per_node_hour: cheap\n",
 		"the same option twice":        "wait: fcfs\nwait: windowed\n",
 		"a value of the wrong kind":    "long_poll: sometimes\n",
 		"not YAML":                     "{{{\n",
