@@ -177,7 +177,7 @@ func runAgents(args []string) error {
 
 func runAgent(args []string) error {
 	if len(args) == 0 {
-		return fmt.Errorf("usage: fluxq agent init|run|alloc|allocs|release|revoke ...")
+		return fmt.Errorf("usage: fluxq agent init|run|pause|resume|alloc|allocs|release|revoke ...")
 	}
 	switch args[0] {
 	case "init":
@@ -188,8 +188,18 @@ func runAgent(args []string) error {
 		principal := fs.String("principal", "", "public key (text or file) of the user whose signed jobs this agent will run")
 		insecure := fs.Bool("allow-plain-http", false, "allow an http://localhost control plane (testing only)")
 		_ = fs.Parse(args[1:])
-		if *dir == "" || *token == "" || *principal == "" {
-			return fmt.Errorf("usage: FLUXQ_ENROLL_TOKEN=T fluxq agent init --dir D --principal PUBKEY [--cluster NAME]")
+		var missing []string
+		if *dir == "" {
+			missing = append(missing, "--dir")
+		}
+		if *token == "" {
+			missing = append(missing, "$FLUXQ_ENROLL_TOKEN (the token `fluxq enroll` printed; it must be exported in this shell)")
+		}
+		if *principal == "" {
+			missing = append(missing, "--principal")
+		}
+		if len(missing) > 0 {
+			return fmt.Errorf("agent init: missing %s\nusage: FLUXQ_ENROLL_TOKEN=T fluxq agent init --dir D --principal PUBKEY [--cluster NAME]", strings.Join(missing, ", "))
 		}
 		cfg, err := siteagent.Init(siteagent.InitOptions{Dir: *dir, Token: *token, Principal: *principal, AllowPlainHTTP: *insecure, Cluster: *cluster})
 		if err != nil {
@@ -317,6 +327,27 @@ func runAgent(args []string) error {
 		}
 		fmt.Println("released", *name)
 		return nil
+	case "pause", "resume":
+		fs := flag.NewFlagSet("agent "+args[0], flag.ExitOnError)
+		dir := fs.String("dir", "", "agent directory")
+		reason := fs.String("reason", "", "why (pause only; kept in the agent directory for whoever looks next)")
+		_ = fs.Parse(args[1:])
+		if *dir == "" {
+			return fmt.Errorf("usage: fluxq agent %s --dir D", args[0])
+		}
+		if args[0] == "pause" {
+			if err := siteagent.Pause(*dir, *reason); err != nil {
+				return err
+			}
+			fmt.Println("paused: the agent takes no new work from its next pull on. Jobs already at the site keep running and are still reported.")
+			fmt.Println("        `fluxq agent resume --dir " + *dir + "` to carry on")
+			return nil
+		}
+		if err := siteagent.Resume(*dir); err != nil {
+			return err
+		}
+		fmt.Println("resumed: the agent takes work again from its next pull on")
+		return nil
 	case "revoke":
 		fs := flag.NewFlagSet("agent revoke", flag.ExitOnError)
 		server := serverFlag(fs)
@@ -331,7 +362,7 @@ func runAgent(args []string) error {
 		fmt.Println("revoked", strings.TrimSpace(*id))
 		return nil
 	}
-	return fmt.Errorf("unknown agent command %q (want init|run|alloc|allocs|release|revoke)", args[0])
+	return fmt.Errorf("unknown agent command %q (want init|run|pause|resume|alloc|allocs|release|revoke)", args[0])
 }
 
 func contains(xs []string, x string) bool {

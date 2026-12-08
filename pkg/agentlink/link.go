@@ -377,6 +377,9 @@ func (l *Link) Placeable(cluster string) (bool, string) {
 	if !a.HasScope(protocol.ScopeAcceptWork) {
 		return false, "agent is not allowed to accept work"
 	}
+	if a.Paused {
+		return false, "paused at the site (`fluxq agent resume` there to take work again)"
+	}
 	return true, ""
 }
 
@@ -627,6 +630,14 @@ func (l *Link) applyHeartbeat(a *Agent, env protocol.Envelope) error {
 		return nil // older than what we have
 	}
 	a.AsOf = hb.AsOf.UTC()
+	if hb.Paused != a.Paused {
+		a.Paused = hb.Paused
+		kind := "resumed"
+		if a.Paused {
+			kind = "paused"
+		}
+		l.audit(Record{Kind: kind, Agent: a.ID, Detail: "cluster=" + a.Cluster + " (at the site)"})
+	}
 	a.Limits = protocol.Limits{Accounts: cleanAll(hb.Limits.Accounts), QoS: cleanAll(hb.Limits.QoS), MaxJobs: hb.Limits.MaxJobs}
 	if len(hb.ETABuckets) > maxListed {
 		hb.ETABuckets = hb.ETABuckets[:maxListed]
@@ -799,6 +810,9 @@ func (l *Link) applyReliable(a *Agent, env protocol.Envelope) error {
 		r := m.Reason
 		w.State, w.Answered, w.Reason = queue.Rejected, true, &r
 		w.Note = fmt.Sprintf("%s declined (%s): %s", a.Cluster, r.Code, r.Detail)
+		if r.Code == protocol.CodePaused {
+			w.Note = queue.PausedNote + a.Cluster + " is paused at the site; the job waits for it"
+		}
 		w.UpdatedAt = l.now().UTC()
 		return l.Store.PutWork(w)
 

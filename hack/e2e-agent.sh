@@ -109,6 +109,17 @@ until_ok 90 "the job to complete" sh -c "'$BIN' jobs --server '$URL' | grep -q C
 flux jobs -a --no-header --format='{id.f58} {name} {result}' | tee "$work/flux-jobs.out"
 grep -q COMPLETED "$work/flux-jobs.out" || fail "Flux has no completed job: the work did not really run at the site"
 
+say "5b. pause the agent while it is pulling, then resume it"
+"$BIN" agent pause --dir "$work/agent" --reason "e2e"
+until_ok 30 "hazel to be shown as paused" sh -c "'$BIN' agents --server '$URL' | grep hazel | grep -q paused"
+"$BIN" submit "${S[@]}" --file "$JOB" >/dev/null
+sleep 3
+[ "$(flux jobs -a --no-header | wc -l)" -eq 1 ] || fail "a paused agent submitted a job to Flux"
+"$BIN" agent resume --dir "$work/agent"
+until_ok 30 "hazel to take work again" sh -c "'$BIN' agents --server '$URL' | grep hazel | grep -qw ok"
+until_ok 90 "the job that waited out the pause to complete" \
+    sh -c "[ \"\$('$BIN' jobs --server '$URL' | grep -c COMPLETED)\" -ge 2 ]"
+
 say "6. what must be refused"
 refused "an enrollment token used twice" \
     "$BIN" agent init --dir "$work/agent2" --token "$TOKEN" --principal "$PUB"
@@ -145,8 +156,8 @@ pids[0]=$!
 until_ok 60 "hazel to be placeable again after a restart, with the same pin and no re-enrollment" \
     sh -c "'$BIN' agents --server '$URL' | grep hazel | grep -qw ok"
 "$BIN" submit "${S[@]}" --file "$JOB"
-until_ok 90 "a second job to complete after the restart" \
-    sh -c "[ \"\$('$BIN' jobs --server '$URL' | grep -c COMPLETED)\" -ge 2 ]"
+until_ok 90 "a third job to complete after the restart" \
+    sh -c "[ \"\$('$BIN' jobs --server '$URL' | grep -c COMPLETED)\" -ge 3 ]"
 "$BIN" jobs "${S[@]}"
 
 say "8. revoke the agent"

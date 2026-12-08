@@ -116,6 +116,10 @@ type Heartbeat struct {
 	ETABuckets []ETABucket `json:"eta_buckets,omitempty"`
 	Owned      []Owned     `json:"owned,omitempty"`
 	Work       []WorkState `json:"work,omitempty"`
+	// Paused says the site has asked its agent to take no new work for now
+	// (`fluxq agent pause`). The agent still reports, and still obeys a
+	// cancel; the control plane stops offering to it until this clears.
+	Paused bool `json:"paused,omitempty"`
 }
 
 // Slice is the user's view of the site's resources. Graph is omitted when the
@@ -225,6 +229,9 @@ const (
 	// "policy" because it is the one rejection that may mean the control plane
 	// itself is compromised, and an operator should be able to alert on it.
 	CodeUntrusted = "untrusted"
+	// CodePaused answers an offer that reached a paused agent. It is not a
+	// refusal of the job: the job goes back to waiting for the site.
+	CodePaused = "paused"
 )
 
 // ---- update ----

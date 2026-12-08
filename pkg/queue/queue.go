@@ -40,6 +40,11 @@ const (
 	Lost     State = "LOST"     // the site agent stopped reporting on work it held
 )
 
+// PausedNote starts the note of a Rejected attempt that was turned away only
+// because the site is paused. The site did not decline the job, so it is not
+// counted among the clusters that have: the job waits for the site instead.
+const PausedNote = "paused: "
+
 func (s State) Terminal() bool { return s == Completed || s == Failed || s == Cancelled }
 
 // InFlight reports a matched job that has not finished: what the monitor loop
