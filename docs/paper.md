@@ -1045,6 +1045,90 @@ the real output of the hand-run trial]**
 - Not built: a lower confidence bound or sampling in place of the point
   estimate; a per-user or per-queue record.
 
+## 8d. The packing study: decisions before the first run [2026-12-09]
+
+Plan and steps: `docs/experiments/packing.md`. Nothing has completed yet
+(the one attempt was refused because the cluster did not exist).
+
+- **Resolve, do not list** (vsoch): the plan carries no checklist for the
+  person running it. Prices were checked against AWS's and Google's own
+  published prices; all matched.
+- **Problem size.** The Flux Operator example's 2 x 2 x 2 is a smoke test
+  (2,432 atoms). The earlier performance study ran 64 x 64 x 32 on 3,072
+  cores; the same load per rank on 32 ranks is about 16 x 8 x 8 to
+  16 x 16 x 8. The first trial times 8, 16 and 32 in x and fixes one.
+- **Images** (vsoch asked for newer ones): `lammps-reax:ubuntu2204` (TCP)
+  and `lammps-reax:ubuntu2204-efa`, a matched pair from 2025, same LAMMPS
+  commit, Flux in the image.
+- **EFA is only sold in one size. Worth a paragraph.** None of the c7i
+  shapes has EFA (only 48xlarge does). In the families that have it at
+  several sizes, every size is the same price: hpc7a $7.20 an hour from 24
+  to 192 cores, hpc7g $1.6832 from 16 to 64. So "the same cores on more,
+  smaller instances at the same hourly price", which is the whole premise
+  of packing on general-purpose instances, does not exist once the job
+  needs the fast network: there, spreading out multiplies the price. A
+  scheduler choosing shapes has two different problems depending on
+  whether the job needs that network.
+- **Design agreed with vsoch:** test on TCP first (most common, and
+  comparable with Google). For the real experiment, the TCP packing ladder
+  plus one EFA pair: same instances and node count, EFA image against TCP
+  image. Candidate hpc6a.48xlarge ($2.88, us-east-2). vsoch's worry is
+  capacity on these families; a trial whose nodes do not come is recorded
+  as a result, with the cloud's reason where it gives one.
+- **First completed trial** (c7i.16xlarge x 1, us-east-1, 2026-12-09;
+  one sample): node Ready 44 s after the request, Flux answering at 97 s,
+  node gone 130 s after scale-down. LAMMPS ReaxFF HNS on 32 ranks: 38 s,
+  70 s, 135 s loop time at 8/16/32 x 8 x 8; the study uses 16 x 8 x 8.
+  Billed time for a one-instance trial is about 7.5 minutes, not the 20
+  assumed.
+- **First multi-node trial** (c7i.xlarge x 16, one sample): nodes Ready
+  at 80 s against 44 s for one instance, Flux at 179 s against 97 s; loop
+  time 81 s against 70 s (+15%). All sixteen arrived within 34 s of each
+  other: the cost of sixteen is not sixteen waits. **But the group spread
+  over two zones (8 and 8)**, which a managed node group does unless told
+  otherwise, so that +15% is not yet a packing number. Groups are now
+  pinned to one zone. Worth saying in the paper: the default behaviour of
+  the cloud changed the experiment without any error or notice, and only
+  the node records kept by the script showed it.
+- **AWS arm run, 25 trials, all completed** (c7i, 64 vCPUs as 1/2/4/8/16
+  instances, one zone, five each). Median seconds to Flux answering: 104,
+  106, 111, 117, 126; the sixteen-instance shape has a tail (one at 168).
+  LAMMPS loop time medians 71.5, 71.8, 69.3, 71.5, 73.0 s: **no slowdown
+  from spreading out**, against my expectation. Communication rises from
+  5% to 6-8% but the pair computation gets faster on smaller instances
+  (47 s to 41 s), which cancels it. Capacity never short; flux-secretary
+  one attempt in all 75 runs. Billed time 466 s to 521 s: the whole price
+  of sixteen small instances over one large one was 12% more billed time,
+  all of it start-up. Cost $9.55. For the simulator: start-up of an
+  on-demand site is about 105 s plus about 1.4 s per extra instance with a
+  tail at many instances, capacity 1, and about 130 s of paid time after
+  the job to let the nodes go, which the simulator does not charge today.
+  The one two-zone trial (80-81 s) was slower than any one-zone trial of
+  the same shape (72-77 s): placement mattered more than instance count.
+- **Same ladder at half the problem size** (155,648 atoms, 25 trials, all
+  completed, $7.73): loop time medians 37.4, 38.2, 39.4, 43.5, 44.5 s for
+  1/2/4/8/16 instances: +19% at sixteen. The cost is in charge
+  equilibration (`fix qeq/reax`, an iterative solver that communicates
+  every iteration; LAMMPS reports it under Modify, not Comm): 9.9 s to
+  18.1 s. At the larger size it also grew (19.8 to 26.2 s) but a faster
+  pair computation on smaller instances hid it. So whether packing costs
+  run time depends on atoms per rank, and a scheduler that knows only
+  "LAMMPS, 32 ranks" cannot tell which case it has. Figure:
+  `docs/experiments/packing-aws.png` (`hack/packing-plot.py`). Start-up
+  over all 50 trials: 107, 106, 111, 116, 134 s.
+- **flux-secretary works with no token** against Flux 0.61.2: mode
+  `deterministic`, it read the resources from Flux, chose
+  `flux submit -N 1 -n 32` ("one rank per core"), one attempt each. Its
+  last line is the whole transcript as JSON (status, rc, attempts, reason),
+  which is what a site agent would read to decide what happens next. Its
+  retry has not been seen yet, because nothing failed.
+- **Two failures before that were ours, and both cost money for nothing**:
+  no operator installed; a script asking Flux from outside the instance and
+  waiting 15 minutes. The fix in both cases was to check before paying
+  (a server-side dry run) and to give up sooner with the evidence kept.
+  The same holds for the provisioning backend: check what can be checked
+  before asking the cloud for anything.
+
 ## 10. Limitations, as of now
 
 - Three backends (Flux, Kubernetes for single-pod jobs, Slurm not yet run on a

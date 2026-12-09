@@ -20,13 +20,18 @@
 #   MINICLUSTER  the MiniCluster manifest to apply                 (required)
 #   NAME         the MiniCluster's name in that manifest           (required)
 #   APP          the command to time, run in the lead broker       (required)
-#                e.g. "flux run -N 4 -n 32 lmp -in in.reaxff.hns -v x 2 -v y 2 -v z 2"
+#                e.g. "flux run -N 4 -n 32 lmp -v x 2 -v y 2 -v z 2 -in in.reaxff.hns -nocite"
 #   NAMESPACE    default: default
 #   REPEATS      how many times APP is run, default 3
+#   WHY          shell command that asks the cloud why nodes did not come;
+#                its output is kept in the logs when a trial gives up.
+#                e.g. "aws eks describe-nodegroup --cluster-name packing --nodegroup-name c7i-4xlarge --query nodegroup.health"
 #   GIVE_UP      seconds to wait for the nodes before giving up, default 900
-#   IN_BROKER    how a command reaches Flux inside the lead pod, default "".
-#                Depending on the operator version this is nothing, or a
-#                `flux proxy local://...` prefix.
+#   BROKER_WAIT  seconds to wait for the brokers once the pods are Ready,
+#                default 180
+#   IN_BROKER    a prefix for every command run in the lead pod, default "".
+#                The script finds the broker's socket itself and sets
+#                FLUX_URI, so this is normally not needed.
 #
 # Whatever happens, SCALE_DOWN is run before the script exits: a trial that
 # fails must not leave instances running.
@@ -38,6 +43,7 @@ ns=${NAMESPACE:-default}
 repeats=${REPEATS:-3}
 give_up=${GIVE_UP:-900}
 in_broker=${IN_BROKER:-}
+broker_wait=${BROKER_WAIT:-180}
 
 mkdir -p "$(dirname "$out")"
 logs="${out%.json}.logs"
@@ -87,6 +93,18 @@ finish() {
 }
 trap finish EXIT
 
+# 0. Before anything is paid for: would the cluster take the MiniCluster at
+# all? This catches a missing operator and a wrong manifest.
+t_request=$(now)
+if ! kubectl apply --dry-run=server -f "$MINICLUSTER" -n "$ns" >"$logs/check.log" 2>&1; then
+  outcome=not_ready_to_run
+  cat "$logs/check.log" >&2
+  trap - EXIT
+  printf '{\n  "outcome": "%s"\n}\n' "$outcome" >"$out"
+  echo "wrote $out ($outcome): nothing was scaled up"
+  exit 1
+fi
+
 # 1. Ask for the nodes, and wait until every one is Ready.
 t_request=$(now)
 if ! eval "$SCALE_UP" >"$logs/scale-up.log" 2>&1; then
@@ -99,6 +117,7 @@ while [ "$(ready_nodes)" -lt "$NODES" ]; do
     # did not come. How many nodes did arrive is in nodes.json.
     outcome=no_capacity
     kubectl get nodes -l "$SELECTOR" -o json >"$logs/nodes.json" 2>/dev/null
+    [ -n "${WHY:-}" ] && eval "$WHY" >"$logs/why.log" 2>&1
     exit 1
   fi
   sleep 2
@@ -121,10 +140,17 @@ done
 t_pods=$(now)
 kubectl get pods -n "$ns" -l "job-name=$NAME" -o json >"$logs/pods.json"
 lead=$(kubectl get pods -n "$ns" -l "job-name=$NAME" --sort-by=.metadata.name -o jsonpath='{.items[0].metadata.name}')
-inlead() { kubectl exec -n "$ns" "$lead" -- sh -c "$in_broker $*"; }
-while [ "$(inlead "flux resource list -s up -no {nnodes}" 2>/dev/null | tr -d '[:space:]')" != "$NODES" ]; do
-  if [ "$(since "$t_pods" "$(now)" | cut -d. -f1)" -ge "$give_up" ]; then
+# A shell started by kubectl exec is not inside the Flux instance: it has to
+# be pointed at the lead broker's socket. Where the operator puts that has
+# varied, so it is looked for.
+find_flux='for s in /mnt/flux/view/run/flux/local /run/flux/local $(find /mnt/flux /run /tmp /var/run -name "local*" -type s 2>/dev/null); do if [ -S "$s" ]; then export FLUX_URI=local://$s; break; fi; done'
+inlead() { kubectl exec -n "$ns" "$lead" -- sh -c "$find_flux; $in_broker $*"; }
+while [ "$(inlead "flux resource list -s up -no {nnodes}" 2>"$logs/brokers.err" | tr -d '[:space:]')" != "$NODES" ]; do
+  if [ "$(since "$t_pods" "$(now)" | cut -d. -f1)" -ge "$broker_wait" ]; then
     outcome=brokers_not_up
+    # Everything needed to see why without a node to look at.
+    inlead 'echo FLUX_URI=$FLUX_URI; find /mnt/flux /run /tmp /var/run -name "local*" -type s; ps aux | head -40' >"$logs/lead.txt" 2>&1
+    kubectl logs -n "$ns" "$lead" --all-containers --tail=200 >"$logs/lead.log" 2>&1
     exit 1
   fi
   sleep 2
@@ -132,6 +158,9 @@ done
 t_flux=$(now)
 inlead "flux resource list" >"$logs/resources.txt" 2>&1
 inlead "lscpu" >"$logs/lscpu.txt" 2>&1
+# The processor of every node, not only the lead: some instance families do
+# not promise one. Lines are prefixed with the broker's rank.
+inlead "flux exec -r all -l lscpu" >"$logs/lscpu-all.txt" 2>&1
 
 # 3. The application, a few times. The first run pulls nothing new (the image
 # is already on every node) but does find cold caches; all are kept.

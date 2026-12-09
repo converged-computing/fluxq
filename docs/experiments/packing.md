@@ -1,9 +1,8 @@
 # The packing study: one job, the same cores, different instance sizes
 
-**Status: a plan. Nothing here has been run.** The prices are from
-third-party price trackers read on 2026-12-08 and must be checked against
-the providers' own pages before anything is started. The script
-(`hack/packing-trial.sh`) was written without access to a cluster.
+**Status: the AWS arm has been run twice (2026-12-09), at two problem
+sizes: 50 trials, all completed.** Results and the figure are under "AWS
+results". Nothing has been run on Google, and the EFA pair is not set up.
 
 ## The question
 
@@ -58,6 +57,33 @@ Choices, and why:
   what Kubernetes reserves for itself on a small node (a larger share than
   on a big one) never changes the rank count. Each pod asks for half its
   node's vCPUs.
+- **There is no EFA, on any shape.** In the c7i family only `c7i.48xlarge`
+  and `c7i.metal-48xl` support it (AWS's EFA instance list, read
+  2026-12-09), and the cluster file does not ask for it or for a placement
+  group. MPI between nodes goes over TCP on the ordinary interface. So the
+  run-time column measures what packing costs on general-purpose
+  instances, not what it costs on a network built for MPI; the provisioning
+  columns do not depend on it.
+- **The first runs are TCP only.** It is what most cloud users have, and
+  it is the only thing that can be compared with Google's e2.
+- **For the real experiment, an EFA arm beside it, and it cannot be a
+  packing ladder.** AWS's own prices (2026-12-09): `hpc7a` is $7.20 an hour
+  at every size from 12xlarge (24 cores) to 96xlarge (192 cores), and
+  `hpc7g` is $1.6832 at every size from 4xlarge to 16xlarge. A smaller size
+  is the same machine with cores switched off at the same price, so with
+  EFA the same cores on more instances cost in proportion to the number of
+  instances. That is a finding for the paper before anything is run: the
+  network built for MPI is only sold in one size. The EFA arm is therefore
+  one pair: the same instances, the same node count, once with the EFA
+  image and once with the TCP image, so that the only difference is the
+  network. The candidate is `hpc6a.48xlarge` (96 cores, $2.88 an hour, EFA,
+  amd64 so both images run on it) in us-east-2, where it is sold; c7i costs
+  the same there, so the whole AWS arm can move to that region and one
+  cluster. Not yet in the cluster file.
+- **Capacity is the worry on the HPC families**, more than on c7i. A trial
+  whose nodes do not come is a result, recorded as `no_capacity` with how
+  many came and, where the cloud says, why (the `WHY` setting of the
+  script).
 - **The Google arm is half the size** because e2 stops at 32 vCPUs. The two
   arms are not compared with each other: different processors, and e2 is
   whatever processor Google has free that day. Each arm is a trend across
@@ -118,18 +144,211 @@ the image is the same for every shape, so it shifts every shape equally.
 
 ### The application
 
-One you already run under the Flux Operator, so that the image is known
-good: LAMMPS with the ReaxFF HNS input is the obvious one, at a size that
-runs for one to two minutes on 32 cores. **The image and the exact command
-are yours to name**; I have not picked one because I cannot check from here
-which images are current.
+LAMMPS with the ReaxFF HNS input, in the images converged-computing built
+for its cloud performance study (read from the registry on 2026-12-09):
+
+| | image | built | MPI |
+|---|---|---|---|
+| TCP | `ghcr.io/converged-computing/lammps-reax:ubuntu2204` | 2025-05-05 | Open MPI 4.1.2 |
+| EFA | `ghcr.io/converged-computing/lammps-reax:ubuntu2204-efa` | 2025-06-06 | the EFA installer's Open MPI |
+
+Both are amd64, the same LAMMPS commit, Flux 0.61.2 in the image, and the
+working directory `/opt/lammps/examples/reaxff/HNS`. The command is
+`lmp -v x X -v y Y -v z Z -in in.reaxff.hns -nocite`. The only ARM build I
+found there is `metric-lammps-cpu:hpc7g`, from 2024-07.
+
+That study ran 64 x 64 x 32 on 3,072 cores, about 43 cells per rank. The
+same load on 32 ranks is about 1,400 cells, between 16 x 8 x 8 and
+16 x 16 x 8.
+
+The Flux Operator example's size, 2 x 2 x 2, is a smoke test and is not used: the input
+has 304 atoms per cell and runs 100 steps, so that is 2,432 atoms, 76 per
+rank on 32 ranks, and it ends in about a second. The aim is a run of one to
+two minutes on 32 cores with enough atoms per rank that the network between
+nodes matters. My estimate is that this is between 8 x 8 x 8 (155,648
+atoms) and 32 x 8 x 8 (622,592 atoms), but it is an estimate: I have no
+LAMMPS here to time. The first trial therefore runs 8, 16 and 32 in x once
+each, and the size that lands in one to two minutes is fixed for every
+shape.
+
+flux-secretary is not in these images. The MiniCluster installs it from PyPI
+when each pod starts (`flux python -m pip install --user flux-secretary`),
+which is inside the measured pods-ready time and the same for every shape.
+
+## First trial: c7i.16xlarge, one instance, 2026-12-09
+
+Three attempts. The first two found faults in the setup, not in the cloud:
+the Flux Operator was not installed (the script now checks before it
+scales anything), and the script asked Flux from a shell that was not
+pointed at the broker (it now finds the socket). The third completed.
+
+| measure | seconds from the request |
+|---|---|
+| node Ready | 44.4 (49.8 and 50.0 on the two earlier attempts) |
+| pod Ready, image pulled, flux-secretary installed | 94.1 |
+| Flux answering | 97.0 |
+| scale-down asked, after the runs | 356.9 |
+| node gone | 486.1 |
+
+So a node costs about 45 seconds to get, the MiniCluster 50 more, and
+letting go about 130. The processor was an Intel Xeon Platinum 8488C, 64
+vCPUs, 2 threads per core, in us-east-1a.
+
+The application, 32 ranks, through flux-secretary (which needed no token:
+it ran in its `deterministic` mode, chose `flux submit -N 1 -n 32` from
+what Flux reported, and succeeded on the first attempt each time):
+
+| size | atoms | LAMMPS loop time | job run time |
+|---|---|---|---|
+| 8 x 8 x 8 | 155,648 | 38.3 s | 41.1 s |
+| 16 x 8 x 8 | 311,296 | 70.4 s | 73.8 s |
+| 32 x 8 x 8 | 622,592 | 135.1 s | 139.8 s |
+
+**The size for the study is 16 x 8 x 8**: 70 seconds on one node, 9,728
+atoms per rank, 519 MB per rank (16.6 GB in all, against 8 GB on each
+c7i.xlarge with 2 ranks: it fits). On one node communication is 5% of the
+loop; that share is the number to watch as the shapes get smaller.
+
+Cost of the three attempts: about $1.40, of which $0.90 was the second
+attempt waiting 15 minutes for brokers (that wait is now 3 minutes).
+
+## Second trial: c7i.xlarge, sixteen instances, 2026-12-09
+
+Completed at the first attempt; the first time anything here ran on more
+than one node. One sample of each shape, so differences are indications.
+
+| measure | 1 x c7i.16xlarge | 16 x c7i.xlarge |
+|---|---|---|
+| nodes Ready | 44 s | 80 s |
+| pods Ready | 94 s | 176 s |
+| Flux answering | 97 s | 179 s |
+| LAMMPS loop time, 16 x 8 x 8, 32 ranks | 70.4 s | 80.5, 81.4, 81.4 s |
+| communication share of the loop | 5.0% | 6.0% |
+| node gone after scale-down | 129 s | 138 s |
+
+All sixteen instances were created within 9 seconds of each other and
+became Ready within 34 seconds of each other; one pod landed on each.
+flux-secretary chose `flux submit -N 16 -n 32` and succeeded first time on
+all three runs. The three runs agree to about 1%.
+
+**The instances came up in two zones, 8 in us-east-1a and 8 in
+us-east-1d.** A one-instance shape cannot cross zones, so as it stands the
+run-time difference mixes "more nodes" with "two zones". The cluster file
+now keeps every shape in us-east-1a; the node groups have to be made again
+for that (below), and this trial is kept as the two-zone sample.
+
+## AWS results: five shapes, five repetitions, 2026-12-09
+
+25 trials over 3.2 hours, one at a time, shapes in a new random order each
+repetition, every node in us-east-1a, every lead node an Intel Xeon
+Platinum 8488C. All 25 completed. No request was short of capacity, and
+flux-secretary succeeded at its first attempt in all 75 runs. Trials cost
+$9.55. `python3 hack/packing-summary.py results/aws` prints all of this.
+
+Seconds from the request, median of five trials [lowest to highest]:
+
+| shape | instances | nodes Ready | Flux answering | let go (scale-down to gone) | billed |
+|---|---|---|---|---|---|
+| c7i.16xlarge | 1 | 50 [47-56] | 104 [102-112] | 129 [124-136] | 466 [444-481] |
+| c7i.8xlarge | 2 | 50 [46-52] | 106 [103-108] | 135 [129-141] | 475 [452-481] |
+| c7i.4xlarge | 4 | 53 [48-58] | 111 [106-116] | 136 [130-137] | 473 [459-475] |
+| c7i.2xlarge | 8 | 53 [48-60] | 117 [112-125] | 130 [124-131] | 485 [473-490] |
+| c7i.xlarge | 16 | 61 [52-87] | 126 [120-168] | 137 [130-162] | 521 [494-532] |
+
+LAMMPS, 16 x 8 x 8, 32 ranks, 15 runs per shape:
+
+| shape | instances | loop time, median [range] | communication share |
+|---|---|---|---|
+| c7i.16xlarge | 1 | 71.5 s [66.8-72.0] | 5.0% |
+| c7i.8xlarge | 2 | 71.8 s [64.2-74.3] | 5.2% |
+| c7i.4xlarge | 4 | 69.3 s [67.3-72.0] | 8.3% |
+| c7i.2xlarge | 8 | 71.5 s [70.8-85.8] | 7.0% |
+| c7i.xlarge | 16 | 73.0 s [71.6-76.8] | 6.4% |
+
+What it says, against what I expected:
+
+- **Getting sixteen instances costs about 20 seconds more than getting
+  one**, at the median, and has a tail: one sixteen-instance trial took
+  168 seconds to Flux where the others took 120 to 130. One to eight
+  instances are within a few seconds of each other. Expected ("grows
+  slowly"), and it is slower still than I guessed.
+- **Capacity was never short.** Expected for on-demand at 64 vCPUs. This
+  study gives the simulator a start-up distribution and a capacity of 1;
+  it does not say anything about scarce shapes.
+- **The application does not slow down as it is spread out.** I expected
+  it to, most at sixteen nodes. The medians are within 4 seconds of each
+  other, in no order; sixteen nodes is 2% slower than one. Communication
+  goes from 5% to 6-8% of the loop, and the pair computation gets
+  *faster* on smaller instances (47 s on one node, 41 s on sixteen), which
+  about cancels it: fewer ranks share each machine's memory. At this size,
+  on TCP in one zone, packing is free in run time.
+- **Two zones cost more than sixteen nodes.** The one two-zone trial ran
+  80-81 s; the five one-zone trials of the same shape ran 72-77 s.
+- **So the price of spreading out is start-up and nothing else**: a
+  sixteen-instance trial is billed 12% longer than a one-instance one
+  (521 s against 466 s) for the same work, $0.41 against $0.37.
+
+Limits: one evening, one zone, one region, one application at one size
+that is dominated by computation, five trials a shape. The processor was
+read on the lead node only. A larger share of communication (a different
+application, or more ranks) is where TCP should start to show.
+
+## AWS results at half the problem size, 2026-12-09
+
+The same ladder at 8 x 8 x 8 (155,648 atoms, 4,864 per rank), on a new
+cluster in the same zone. 25 trials in 2.6 hours, all completed, $7.73.
+
+| shape | instances | Flux answering | loop time, median [range] | pair | charge equilibration |
+|---|---|---|---|---|---|
+| c7i.16xlarge | 1 | 108 [97-125] | 37.4 s [36.3-40.3] | 24.8 s | 9.9 s |
+| c7i.8xlarge | 2 | 106 [100-119] | 38.2 s [37.7-38.9] | 22.4 s | 11.8 s |
+| c7i.4xlarge | 4 | 111 [109-115] | 39.4 s [37.9-41.2] | 22.3 s | 13.2 s |
+| c7i.2xlarge | 8 | 114 [110-126] | 43.5 s [38.4-45.4] | 21.8 s | 17.6 s |
+| c7i.xlarge | 16 | 135 [118-158] | 44.5 s [42.7-48.2] | 22.2 s | 18.1 s |
+
+Here spreading out does cost run time: 19% at sixteen instances, 16% at
+eight, 5% at four. The cost is in the charge equilibration (LAMMPS's
+"Modify" time, `fix qeq/reax`), an iterative solver that exchanges data
+between ranks at every iteration: it nearly doubles from one instance to
+sixteen. LAMMPS's own "Comm" line does not show it (6% to 8% throughout).
+The pair computation is again faster on smaller instances.
+
+The larger problem has the same pattern underneath: equilibration goes
+from 19.8 s to 26.2 s, and the pair computation from 47.3 s to 41.2 s,
+which hides it.
+
+## Both runs together
+
+![Figure 1](packing-aws.png)
+
+**Figure 1.** Time to ready and LAMMPS wall time for 64 vCPUs of AWS c7i
+bought as 1 to 16 instances, each relative to its median on one instance
+(given in the legend). Boxes span the quartiles, with a line at the median;
+whiskers reach the lowest and highest value. Time to ready, 10 trials per
+shape; wall time, 15 runs per shape. A one-page account is in
+`packing-summary.md`.
+
+1. **Start-up.** One to eight instances are ready in 106 to 116 s. Sixteen
+   take 134 s and vary more (118 to 168 s). No request was refused or
+   left short in 50 trials.
+2. **Run time depends on the problem.** At 9,728 atoms per rank the
+   five shapes run within 5% of each other. At 4,864 atoms per rank,
+   sixteen instances are 19% slower than one.
+3. **Cost.** Every shape costs $2.856 an hour. A sixteen-instance trial
+   was billed 12% longer than a one-instance trial at the larger size and
+   17% longer at the smaller, for the same work.
+4. **Zones.** The one trial that spread over two zones ran about 11% slower than
+   the same shape in one zone.
 
 ## Cost
 
-Per trial I assume 20 minutes billed: 5 for nodes, 3 for the MiniCluster and
-image pull, 5 for three runs, 5 to drain, 2 spare. The real figure is one of
-the things being measured; the first trial of each cloud will say whether 20
-is right.
+The estimate below assumes 20 minutes billed per trial. The first trial
+says that is about twice too much for the one-instance shape: 100 seconds
+to Flux, three runs of 74 seconds, 130 seconds to let go is about 7.5
+minutes. Shapes with more instances will take longer to arrive and
+perhaps to run, which is the thing being measured, so the tables keep 20
+minutes as the ceiling; the AWS trials are more likely $10 to $15 than
+$24.
 
 **AWS**
 
@@ -145,21 +364,20 @@ is right.
 | item | how much | cost |
 |---|---|---|
 | trials | 5 shapes x 3 repetitions x 20 min x $1.072/h | $5.36 |
-| GKE management fee | about 6 h x $0.10 (one zonal cluster is reported to be covered by the free tier credit) | $0.60 |
+| GKE management fee | about 6 h x $0.10; one zonal cluster is covered by Google's monthly free-tier credit ($74.40), so this is $0 if the account has no other cluster | $0.60 |
 | one e2-standard-2 for the operator | about 6 h x $0.067 | $0.40 |
 | **total** | | **about $6.50** |
 
-**Both: about $32.** I would set budget alerts at $60 on AWS and $15 on
-Google, and stop if either is reached.
+**Both: about $32.**
 
-Not in those figures, because I have not verified the prices:
+Not in those figures, and small:
 
 - **Root disks.** One small volume per node for 20 minutes; cents in total.
-- **A NAT gateway on AWS.** `eksctl` creates one by default and it is
-  charged by the hour whether or not anything runs. Either create the
-  cluster with public subnets only, or add its hourly price times the life
-  of the cluster.
-- **Data transfer** for image pulls: small, and the same for every shape.
+- **Data transfer** for image pulls: the same for every shape.
+
+There is no NAT gateway to pay for: the cluster file turns it off
+(`vpc.nat.gateway: Disable`). The nodes are in public subnets and reach the
+image registry directly.
 
 The largest risk to the estimate is not a price but a leftover: a node pool
 that did not scale down. The script scales down on every exit, and waits
@@ -208,15 +426,6 @@ instances) would save nothing: every shape costs the same per hour.
    do not come, is the real counterpart of the simulator's on-demand site.
    It is a new backend and is not built.
 
-## Before running
-
-- [ ] Check every price above on the providers' pricing pages.
-- [ ] Name the application image and command.
-- [ ] Decide on the NAT gateway.
-- [ ] Set the two budget alerts.
-- [ ] Run one trial of the largest shape on each cloud by hand, read its
-      JSON, and correct the 20-minute assumption and the script.
-
 ## First session: one trial on AWS
 
 The aim is not data. It is to find out what is wrong with the script and
@@ -224,34 +433,141 @@ with the 20-minute assumption, for a dollar or two. The commands are
 written from memory of the tools and have not been run; correct them as
 you go and keep what you ran.
 
-1. Check the c7i prices and the EKS fee on AWS's own pages. Set a budget
-   alert.
-2. Create the cluster: EKS in us-east-1 with one managed node group of one
-   c7i.large for the operator, and one managed node group per shape
-   (`c7i-16xlarge`, `c7i-8xlarge`, `c7i-4xlarge`, `c7i-2xlarge`,
-   `c7i-xlarge`) with minimum 0, desired 0, and maximum 1, 2, 4, 8 and 16.
-   Give the shape groups a taint or the MiniCluster a node selector, so its
-   pods cannot land on the operator's node.
-3. Install the Flux Operator as you normally do.
-4. Write `minicluster-c7i-16xlarge.yaml`: size 1, your LAMMPS image,
-   interactive (so the script can run the application itself), node
-   selector for that group, each pod asking for half the node's vCPUs, and
-   flux-secretary installed.
-5. Run one trial:
+1. Create the cluster. This is the step that starts costing money, and
+   the trial script does not do it:
+
+   ```sh
+   eksctl create cluster -f docs/experiments/eks-packing.yaml
+   ```
+
+   If it finishes without writing the kubeconfig, write it yourself and
+   check that the system node is there:
+
+   ```sh
+   aws eks update-kubeconfig --region us-east-1 --name packing
+   kubectl get nodes
+   ```
+
+   It makes a cluster named `packing` in us-east-1 with one c7i.large for
+   the operator and one node group per shape at zero instances. Each
+   group's nodes carry a `packing=<group>` label for the MiniCluster's node
+   selector. Without the cluster the trial ends at once with
+   `"outcome": "request_refused"`, and `0.logs/scale-up.log` says why.
+2. Install the Flux Operator:
+
+   ```sh
+   kubectl apply -f https://raw.githubusercontent.com/flux-framework/flux-operator/main/examples/dist/flux-operator.yaml
+   ```
+
+3. Run one trial. The MiniCluster is
+   `docs/experiments/minicluster-c7i-16xlarge.yaml`: one pod on that group,
+   32 CPUs, interactive, so the script runs the application itself.
 
    ```sh
    NODES=1 SELECTOR=eks.amazonaws.com/nodegroup=c7i-16xlarge \
    SCALE_UP="eksctl scale nodegroup --cluster packing --name c7i-16xlarge --nodes 1" \
    SCALE_DOWN="eksctl scale nodegroup --cluster packing --name c7i-16xlarge --nodes 0" \
-   MINICLUSTER=minicluster-c7i-16xlarge.yaml NAME=packing \
-   APP="flux-secretary run -- lmp -in in.reaxff.hns -v x 2 -v y 2 -v z 2" \
+   MINICLUSTER=docs/experiments/minicluster-c7i-16xlarge.yaml NAME=packing \
+   REPEATS=1 \
+   APP='for x in 8 16 32; do flux python -m fluxsecretary.cli run -- lmp -v x $x -v y 8 -v z 8 -in in.reaxff.hns -nocite; done' \
    bash hack/packing-trial.sh results/aws/c7i.16xlarge/0.json
    ```
 
-6. Confirm in the console that the group is back at 0 instances.
-7. Keep `results/aws/c7i.16xlarge/0.json` and the `0.logs` directory beside
+4. Confirm in the console that the group is back at 0 instances.
+   This first trial runs the application at three sizes, once each, to
+   choose the size; LAMMPS prints each run's `Loop time` in
+   `0.logs/run-1.out`.
+5. Keep `results/aws/c7i.16xlarge/0.json` and the `0.logs` directory beside
    it. From those the script is fixed, the per-trial time and cost are
    corrected, and the loop over shapes and repetitions is written.
 
-Then the same once on Google with `e2-standard-32`, and only then the full
-runs.
+Then delete the cluster if you are stopping for the day
+(`eksctl delete cluster -f docs/experiments/eks-packing.yaml --wait`), the
+same once on Google with `e2-standard-32`, and only then the full runs.
+
+## The AWS runs
+
+`hack/packing-study.sh` runs every shape through the trial script, in a
+new random order each repetition, at the size the first trial fixed
+(16 x 8 x 8, three runs per trial). It skips trials that already have a
+result, stops if a trial leaves instances behind, and has not been run on
+a shape with more than one instance.
+
+One trial of the hardest shape first, sixteen instances. This is where MPI
+between nodes, one pod per node, and brokers finding each other are tried
+for the first time (about $0.50):
+
+```sh
+REPS=1 bash hack/packing-study.sh c7i-xlarge
+```
+
+Before the full runs, make the shape groups again in one zone (the
+cluster itself stays; a few minutes, and nothing is running in them):
+
+```sh
+eksctl delete nodegroup -f docs/experiments/eks-packing.yaml --include 'c7i-*' --approve --wait
+eksctl create nodegroup -f docs/experiments/eks-packing.yaml --include 'c7i-*'
+mv results/aws/c7i-xlarge results/aws/two-zones-c7i-xlarge
+```
+
+Then everything, five repetitions of five shapes (it will skip the one
+above):
+
+```sh
+bash hack/packing-study.sh
+```
+
+Results are in `results/aws/<shape>/<repetition>.json`, with each trial's
+logs beside it.
+
+## The Google runs
+
+Not yet run. `hack/packing-gke.sh up` makes a zonal GKE cluster named
+`packing` in us-central1-a with one e2-standard-2 for the operator, one
+pool per shape at zero, and the Flux Operator. It uses whatever project
+gcloud is set to. The project needs quota for 34 E2 CPUs and 17 in-use
+addresses in us-central1.
+
+```sh
+bash hack/packing-gke.sh up
+REPS=1 CLOUD=gcp bash hack/packing-study.sh e2-standard-2    # sixteen instances, once
+CLOUD=gcp bash hack/packing-study.sh                         # five repetitions of five shapes
+SIZE="4 8 8" OUT=results/gcp-small CLOUD=gcp bash hack/packing-study.sh
+bash hack/packing-gke.sh down
+```
+
+The shapes are 32 vCPUs (16 ranks) as 1 to 16 instances, $1.072 an hour
+each. The default size is 8 x 8 x 8, which gives each rank the 9,728 atoms
+it had in the larger AWS run; 4 x 8 x 8 gives the 4,864 of the smaller
+one. Each full pass should cost about $4. Idle, the cluster costs about
+$0.07 an hour.
+
+### First Google trial: sixteen e2-standard-2, 2026-12-10
+
+Completed at the first attempt, so the GKE script and the Google path of
+the loop work. One trial:
+
+| measure | value |
+|---|---|
+| nodes Ready | 77 s (all sixteen within 24 s of each other, one zone) |
+| pods Ready | 259 s |
+| Flux answering | 264 s |
+| LAMMPS loop time, x=8, y=8, z=8, 16 ranks | 154, 154, 173 s |
+| node pool back to zero | 101 s |
+| billed | 868 s, about $0.26 |
+
+One pod per node, sixteen nodes, as intended. Three things differ from
+AWS already:
+
+- **The processor is old and slow.** The lead node was an "Intel Xeon CPU
+  @ 2.20GHz" with a 55 MiB L3 cache, which is a Broadwell part from 2016.
+  The same atoms per rank took 71 s on c7i and 154 s here.
+- **Pods take three minutes to start** after the nodes are Ready, against
+  one minute on AWS: pulling and unpacking the images on a 2-vCPU node.
+- **The ranks did not get a whole processor.** LAMMPS reports 79% to 83%
+  CPU use (99.7% on AWS), and the pair time differs between ranks from 74
+  to 100 s. Either the nodes are not all the same, or the node's own
+  daemons are competing for its single core. The script now records the
+  processor of every node (`lscpu-all.txt`) to tell these apart.
+
+At about 14 minutes a trial, a full pass is five to six hours and about $5.
