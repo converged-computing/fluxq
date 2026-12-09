@@ -107,7 +107,11 @@ func Run(sc Scenario, opt Options) (*Result, error) {
 	m := &manager.Manager{Fleet: graph.NewFleet(), Queue: queue.NewMemory(), Matcher: engine,
 		Policy: policy.Backfill{Depth: 1}, Scorer: scorer, Trans: transform.Stub{},
 		Drivers: cluster.NewEmulatedRegistry(cluster.EmulatorConfig{}), Logger: logger, Now: clock}
-	link := agentlink.New(agentlink.NewMemory(), agentlink.Config{HeartbeatInterval: sc.Tick.D()})
+	half := sc.TrustHalfLife.D()
+	if !*sc.Trust {
+		half = -1
+	}
+	link := agentlink.New(agentlink.NewMemory(), agentlink.Config{HeartbeatInterval: sc.Tick.D(), TrustHalfLife: half, TrustWindow: sc.TrustWindow, TrustFloor: sc.TrustFloor})
 	link.Now = clock
 	agentlink.Wire(link, m)
 
@@ -237,7 +241,7 @@ func Run(sc Scenario, opt Options) (*Result, error) {
 	if next < len(arrivals) {
 		return nil, errors.New("the run ended before all the work had arrived (this is a bug in the simulator)")
 	}
-	return report(sc, m, sites, arrivals, ids, now.Sub(Epoch), ticks), nil
+	return report(sc, m, link, sites, arrivals, ids, now.Sub(Epoch), ticks), nil
 }
 
 // scratch is where agent directories go: memory if the machine offers it,

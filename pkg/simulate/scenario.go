@@ -72,6 +72,18 @@ type Scenario struct {
 	// WaitValuePerHour as its --wait-value.
 	Scorer           string  `json:"scorer,omitempty"`
 	WaitValuePerHour float64 `json:"wait_value_per_hour,omitempty"`
+	// Trust is whether the control plane keeps a record of what each site
+	// did with the work it took and ranks on it: on (the default) or off.
+	// TrustHalfLife is how fast that record fades, as `fluxq serve
+	// --trust-half-life` (default 30m), and TrustWindow how many of a site's
+	// last jobs it holds, as `--trust-window` (default 12).
+	Trust         *bool    `json:"trust,omitempty"`
+	TrustHalfLife Duration `json:"trust_half_life,omitempty"`
+	TrustWindow   int      `json:"trust_window,omitempty"`
+	// TrustFloor: a site where a job is less likely than this to start is
+	// held and sent nothing but an occasional try, as `--trust-floor`
+	// (default 0.25; -1 never holds a site).
+	TrustFloor float64 `json:"trust_floor,omitempty"`
 
 	Sites    []SiteSpec   `json:"sites"`
 	Workload WorkloadSpec `json:"workload"`
@@ -215,6 +227,13 @@ func (sc *Scenario) check() error {
 		}
 	default:
 		return fmt.Errorf("scorer %q (want default or cost)", sc.Scorer)
+	}
+	if sc.Trust == nil {
+		on := true
+		sc.Trust = &on
+	}
+	if sc.TrustHalfLife < 0 || sc.TrustWindow < 0 || (!*sc.Trust && (sc.TrustHalfLife != 0 || sc.TrustWindow != 0)) {
+		return errors.New("trust_half_life and trust_window must be positive, and are for trust: on")
 	}
 	if len(sc.Sites) == 0 {
 		return errors.New("no sites")

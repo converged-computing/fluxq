@@ -685,11 +685,26 @@ the cluster for nothing). Caveats to carry into the paper:
   the wait (limits are three times run times, and the scheduler backfills).
   So at 0.5 more work goes to the cloud than a perfect estimate would send.
   Running the same sweep with `wait: windowed` on the cluster would show
-  how much of the curve is the estimate's error. **[open]**
+  how much of the curve is the estimate's error. **[answered another way in
+  8c: the control plane's own correction to the estimate moves the low end
+  of the curve.]**
 - One value for every job. Real jobs differ in what their time is worth.
 - The job is costed at the hours it *asks for*, not what it will use.
 
 ### Plan agreed 2026-12-08 (vsoch: "I agree with your steps and order")
+
+**Updated later the same day (vsoch):** real cloud runs are welcome "if you
+write up the experiment carefully and do cost estimates"; and for scaling,
+"we can bring up kubernetes with the flux operator and a minicluster to
+make it easy". So step 5 is planned as managed Kubernetes plus the Flux
+Operator on both clouds: `docs/experiments/packing.md` has the design, the
+shapes (AWS c7i at 64 vCPUs, Google e2-standard at 32), what is measured,
+and the cost (about $26 on AWS and $6.50 on Google at third-party prices
+read that day, to be checked), and `hack/packing-trial.sh` runs one trial
+**[written, not run]**. Step 3 changes with it: the first real cloud site
+is a MiniCluster with the agent's tested Flux backend in its lead broker;
+an agent that creates a MiniCluster per job and hands the job back when
+nodes do not come is the later, new backend **[not built]**.
 
 1. Merge the wait-aware PR. **[done]**
 2. Simulator with on-demand sites and capacity failure, plus hand-back and
@@ -711,12 +726,260 @@ the cluster for nothing). Caveats to carry into the paper:
    performance measure moves with instance size. Having both clouds makes
    the study stronger.
 
+## 8c. Trust: what a site did, against what it said [built 2026-12-08]
+
+Asked for by vsoch, 2026-12-08: "we need to do an assessment of agent trust.
+Does the agent correctly report what is true? Given that a cluster we think
+can do work returns it, we should have some kind of moving window trust
+score that will decrease, with an intelligent algorithm behind it." It is
+also the answer to the open question in 8b (a cloud with no capacity was
+still sent every job, because "not now" was remembered per job).
+
+### What is kept [pkg/agentlink/trust.go]
+
+Per site, the last 12 jobs it took (`--trust-window`), each with: started
+or not (not = handed back, offer never answered, or lost with the agent);
+for one not started, how long it was there; for one started, the wait the
+site had estimated when it was offered and the wait it had. All times are
+the control plane's clock. Declines are not counted (the job lost nothing),
+nor are jobs that ran and failed. It is stored with the agent's record, so
+it survives a restart with the SQLite store.
+
+### How it is read
+
+The question is the chance p that a job sent now starts. Model: a site is
+delivering or it is not; while delivering it starts a share q of what it
+takes.
+
+- q: kept over kept-plus-broken in the window, leaving out the run of
+  failures the window ends with, each outcome fading with a half-life
+  (`--trust-half-life`, 30 min), starting from one kept promise.
+- d, the chance the run of k failures at the end is an outage and not luck:
+  prior 0.01 against (1-q)^k, with (1-q) never taken below 0.05. So at a
+  site that otherwise delivers, one failure is probably luck (d = 0.17),
+  two are probably not (0.80), three are an outage (0.99); at a site that
+  fails half the time, six in a row are still mostly luck.
+- An outage that has lasted T is expected to last about as long again (a
+  heavy tail, the "Lindy" assumption): the chance it is over, a time D
+  after it was last seen, is D / (T + D + half-life).
+- p = q (1 - d (1 - chance it is over)).
+
+Used two ways. The time a job should expect to lose there is L(1-p)/p,
+where L is the mean time a broken job spent at the site: sending a job to a
+site first is worth it only if its wait plus that is less than the wait
+elsewhere (the job pays L once per failure before the success). And the
+site's wait estimate is multiplied by a correction: the ratio of wait-had
+to wait-said that three in four of its started jobs did not exceed. The sum
+is the *expected wait*, and both scorers use it in place of the site's
+estimate. `fluxq satisfy` shows WAIT (said), EXPECT and TRUST side by side.
+
+Probing needs no mechanism of its own: p rises with time until one job is
+worth risking; sending it restarts the clock, so one job at a time finds
+out; a failure lengthens T and so the time to the next try; a success ends
+the outage and drops its failures from the window (they said the site was
+away, not what it is like when there).
+
+### What did not work on the way (worth a paragraph in the paper)
+
+1. *Sums that fade, no window.* A site with fifty recent successes needed
+   hundreds of failures before the answer changed. Old good behaviour must
+   not outvote new bad behaviour: hence a window counted in jobs.
+2. *Making the memory longer with each failure in a row.* Cut hand-backs at
+   zero capacity to 13 to 29, but after a two-hour outage the cloud stayed
+   shut out for hours (mean wait 48 min in one seed against 6 to 9 with no
+   record at all). A failure must lengthen the time to the next try in
+   proportion to how long the outage has lasted, not without bound.
+3. *Letting the successes before a run of failures fade during it.* The
+   site came to look as if it had never failed, so every run was read as an
+   outage. What the site was like is judged as of when the run began.
+4. *One failure at a site with a clean record read as an outage for
+   certain*, then dropped when the next job started: failures never
+   accumulated, and a site failing half the time read as perfect between
+   them. Hence the floor on how rarely any site is taken to fail.
+5. *The mean ratio as the correction to wait estimates.* Small jobs
+   backfill and wait a tenth of what was said; large jobs do not. The mean
+   promised large jobs the small jobs' luck (expected 23 min, had 50 to
+   75). Hence the three-in-four ratio, which errs towards the site's word.
+
+Each was found by looking at single decisions in the simulator's per-job
+output (`weighed`: what each site said, what was expected, its trust).
+
+### Numbers [simulation, 2026-12-08; three seeds; ranges are min to max]
+
+The scenario of 8b: a 64-node cluster shared with other users, a cloud at
+1.50 per node-hour that gives up on a request after 10 minutes, about 253
+jobs. The cluster alone cannot carry the load, so waits there are long.
+
+Cloud capacity fixed for the whole run, default scorer:
+
+| chance a request is met | handed back, no record | with record | mean wait, no record | with record |
+|---|---|---|---|---|
+| 1.00 | 0 | 0 | 2.2 to 2.3 min | 2.2 to 2.3 min |
+| 0.75 | 50 to 60 | 50 to 60 | 8 to 12 min | 9 to 12 min |
+| 0.50 | 104 to 130 | 101 to 130 | 18 to 30 min | 16 to 31 min |
+| 0.25 | 171 to 185 | 83 to 94 | 42 to 52 min | 49 to 77 min |
+| 0.00 | 225 to 245 | 24 to 28 | 74 to 110 min | 64 to 78 min |
+
+Cloud at full capacity with a two-hour outage in the middle:
+
+| | handed back | mean wait | 95% of jobs wait under |
+|---|---|---|---|
+| no record | 37 to 41 | 6.1 to 9.2 min | 31 to 64 min |
+| record, window 12, half-life 30 min (the defaults) | 8 to 9 | 5.6 to 9.8 min | 35 to 54 min |
+| window 4, half-life 30 min | 8 to 12 | 5.3 to 7.8 min | 28 to 50 min |
+| window 12, half-life 10 min | 13 to 14 | 5.7 to 8.3 min | 26 to 44 min |
+| window 4, half-life 2 h | 6 to 8 | 6.2 to 10.0 min | 47 to 56 min |
+
+Reading:
+
+- Where the record should matter it does: an outage costs 8 or 9 jobs ten
+  minutes each instead of about 40, and a cloud that never delivers costs
+  about 26 instead of nearly every job, with waits no worse.
+- Where failures are random and the site is still the better choice (0.75,
+  0.50), the record changes nothing, which is correct: a job that starts
+  half the time and otherwise loses ten minutes still beats an hour's
+  queue.
+- At 0.25 the record halves the hand-backs and the mean wait is *worse*
+  (49 to 77 min against 42 to 52). Sending work past the cloud lengthens
+  the cluster's queue for everyone, and the rule decides for one job at a
+  time. It is a real cost of a greedy rule on an overloaded system and
+  should be reported as one.
+- Settings matter little in the outage case. A shorter half-life tries
+  again sooner and loses more jobs to it.
+- The cluster's estimates in these runs: said 1.6 to 9.7 hours on average
+  for the jobs that ran there, had 11 to 98 minutes. The simulator now
+  prints this per site (SAID / WAS).
+
+The price-against-waiting curve of 8b again (cloud at full capacity, so
+only the correction to wait estimates is at work):
+
+| an hour of waiting is worth | on the cloud, no record | with record | mean wait, no record | with record | cost, no record | with record |
+|---|---|---|---|---|---|---|
+| 0 | 0% | 0% | 67 to 84 min | 67 to 84 min | 0 | 0 |
+| 0.5 | 62 to 64% | 38 to 41% | 21 to 35 min | 40 to 58 min | 95 to 127 | 37 to 46 |
+| 1 | 74 to 76% | 62 to 69% | 13 to 18 min | 16 to 32 min | 167 to 203 | 97 to 152 |
+| 3 | 83 to 89% | 83 to 89% | 4.6 to 5.0 min | 4.6 to 5.0 min | 259 to 365 | 259 to 365 |
+| 8 and up | unchanged | | | | | |
+
+This answers the caveat left open in 8b. The cluster's estimate over-states
+its wait several times over, so at low values of waiting the uncorrected
+rule paid for the cloud to avoid a wait that was not there. Corrected, less
+work goes to the cloud, the bill falls by half or more, and the mean wait
+rises. Judged by what the rule is trying to minimise (what was paid, plus
+the waiting at its stated worth), the corrected runs come out roughly 10 to
+15% lower at 0.5 and at 1, taking the midpoints of the ranges above; that
+is an estimate from the table, not a per-job calculation. **[open: compute
+it per job and report it properly.]** From 3 upward the cloud wins either
+way and nothing changes.
+
+### Held sites, and failing before the site says so [built 2026-12-09]
+
+vsoch, on the first two limits as first written (a broken promise is known
+only when the site gives up; a failed site is tried more often the worse
+the alternative): "we should not be happy with those limits. a failing
+cluster should not be sent those jobs in the first place." Both are now
+handled in the control plane, and the tables above (three seeds, before
+this change) are superseded by the one below.
+
+- **Held.** If the chance a job starts, taking the run of failures at face
+  value, is under `--trust-floor` (0.25), the site is not placeable: it is
+  sent nothing, whatever there is to gain. One job at a time is tried, at
+  a gap of half the time the site has been failing, never under 15 minutes
+  or over an hour at the defaults. This replaces "tried more often when
+  the alternative is worse" with a bound that does not depend on the
+  alternative. A site that otherwise delivers is held after two failures
+  running.
+- **Overdue.** The link keeps, in memory, the jobs each site has taken and
+  not started. One that has been there more than twice the longest start
+  in the site's record (or twice the wait the site itself estimated for
+  it, if longer), plus two heartbeats, counts as a failure at the end of
+  the record while it stays unstarted. A site with a queue that said "an
+  hour" is not late at ten minutes; a cloud that starts in two minutes is
+  late at about five, half the time it takes to give up. Without the
+  "or what it said" clause the queue site was held for waits it had
+  itself announced, and every job went to the cloud (caught by the
+  price-against-waiting test).
+
+Ten seeds each, medians (min to max), default scorer:
+
+| case | handed back, no record | with record | mean wait, no record | with record |
+|---|---|---|---|---|
+| two-hour outage | 36 (2 to 42) | 5 (2 to 8) | 5.9 min (1.7 to 9.3) | 6.4 min (1.7 to 10.8) |
+| capacity 0 | 228 (154 to 245) | 14 (11 to 18) | 56 min (17 to 110) | 46 min (12 to 92) |
+| capacity 0.25 | 171 (110 to 185) | 24 (11 to 39) | 33 min (10 to 52) | 47 min (12 to 69) |
+| capacity 0.50 | 107 (62 to 130) | 41 (18 to 82) | 16 min (5 to 30) | 31 min (6 to 60) |
+| capacity 0.75 | 47 (24 to 60) | 41 (23 to 49) | 6.2 min (2.8 to 12) | 7.8 min (3.7 to 24) |
+
+Reading: a site that has stopped is now cut off after about five jobs
+instead of every job (outage) and tried about once an hour while it stays
+down (capacity 0: 14 jobs in 13 hours). The price is in the middle rows. A
+cloud that starts half of what it takes is, in this scenario, still faster
+on average than the overloaded cluster, and keeping work away from it
+doubles the mean wait while removing two thirds of the hand-backs. That is
+a choice about what "failing" means, and `--trust-floor` is where it is
+made: at 0 no site is held and the middle rows go back towards the "no
+record" column. Seed-to-seed spread is wide in this overloaded scenario;
+three seeds were not enough to see any of this, which is why the earlier
+table is not to be quoted.
+
+### Inside the allocation: flux-secretary [not integrated; noted 2026-12-09]
+
+vsoch: converged-computing/flux-secretary launches the job inside the
+allocation and responds to failures; "we should not launch a job and have
+it fail and that's it." From its README (read 2026-12-09, not run): a
+Python tool, the workload's entrypoint; it asks Flux what it was given,
+assembles the submit, monitors it, and retries the launch (4 attempts by
+default) with a reason logged for each; exits with the job's return code;
+runs under the Flux Operator with `launcher: true`; deterministic by
+default with optional model backends.
+
+Where it sits relative to what is built: fluxq decides *which site*, and
+its record of a site is about whether work *starts* there. The secretary
+is about whether a job that has its nodes *launches correctly* on them.
+Today a job that starts and fails is reported failed and that is the end
+(deliberately not held against the site). Three ways to join them, none
+built:
+
+1. The job's command is the secretary (`flux-secretary run -- app ...`).
+   Works today with no change: the user signs that command. Right for the
+   packing study.
+2. The site's agent wraps every job in it: a site option, since it changes
+   what runs at the site and the site must have it installed.
+3. The control plane retries a failed job elsewhere when the failure was
+   the site's and not the job's. That needs the secretary's reason to come
+   back in the agent's report (the protocol's update carries only an exit
+   code and a line of detail today), and a rule for which reasons count
+   against a site's record.
+
+### Limits
+
+- **A slow site and a stopped one look alike for a while.** An overdue job
+  counts as a failure until it starts; a site that was merely slow is held
+  until it does.
+- **Holding is by one number.** The floor does not know what the
+  alternative costs; in the overloaded scenario above, holding a
+  half-working cloud is the wrong call for mean wait.
+- **What is out at each site is not stored.** After a restart nothing is
+  overdue until new work is sent.
+- **One correction for every job size.** A correction per size class needs
+  a longer record than twelve jobs.
+- **It measures two promises only.** It does not check the resources a
+  site reports, or its price. A site cannot raise its standing by what it
+  says, but it can avoid lowering it by declining, which is not counted;
+  a site that declines everything is already handled per job, not here.
+- **One scenario family.** The constants (prior 0.01, floor
+  0.05, three in four) were chosen by reasoning and looking at decisions,
+  not fitted.
+- Not built: a lower confidence bound or sampling in place of the point
+  estimate; a per-user or per-queue record.
+
 ## 10. Limitations, as of now
 
 - Three backends (Flux, Kubernetes for single-pod jobs, Slurm not yet run on a
   real cluster). One user (the owner key) per control plane.
-- "Not now" is remembered per job, not per site: the next job is still sent
-  to a site that just handed one back (section 8b).
+- The control plane's record of a site (section 8c) learns of a broken
+  promise only when the site gives up, covers two promises (a job taken
+  starts; the wait is as said), and decides for one job at a time.
 - Agent clusters carry containment only; no software or other descriptive
   subsystems.
 - The wait estimate is per site, not per queue, and as stale as the last pull.
@@ -751,3 +1014,10 @@ the cluster for nothing). Caveats to carry into the paper:
 | 2026-12-08 | Experiments at scale run in a simulator that uses the real control plane and agents; it is never used as a test | repeatable and free, without testing against a stand-in |
 | 2026-12-08 | The packing study runs on AWS with a small Google Cloud arm, not Oxide first | vsoch's access and funding; two clouds strengthen it |
 | 2026-12-08 | Price is the site's statement, like its wait; one number weighs it against waiting | the site knows what it charges; the owner knows what their time is worth |
+| 2026-12-08 | The control plane keeps its own record of each site and ranks on that, not on the site's word | a site can be wrong without lying; only outcomes we see ourselves cannot be talked up |
+| 2026-12-08 | The record is a short window of jobs, and a run of failures is read as one outage whose expected length grows with its age | old good behaviour must not outvote new bad; tries at a failed site thin out without it ever being shut out for good |
+| 2026-12-08 | A decline is not held against a site; a job that ran and failed is not either | declining loses the job no time; a failing job is the job's business |
+| 2026-12-08 | Wait estimates are corrected by the ratio three jobs in four did not exceed, not the mean | one number serves every job size, and small jobs' luck must not be promised to large ones |
+| 2026-12-08 | The packing study runs as managed Kubernetes with the Flux Operator, pools scaled from zero per trial | vsoch's suggestion; one tested path (a MiniCluster is a Flux instance) on both clouds |
+| 2026-12-09 | A site whose chance of starting a job is under a floor is held, and tried one job at a time at bounded gaps | vsoch: a failing cluster should not be sent work in the first place; the bound must not depend on how bad the alternative is |
+| 2026-12-09 | A job a site has not started for twice its usual start, or twice its own estimate, counts as a failure while unstarted | a site must not have to admit to failing to be seen to |

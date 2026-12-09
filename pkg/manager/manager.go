@@ -54,6 +54,11 @@ type Manager struct {
 	// Price (optional) is what the cluster itself says one of its nodes
 	// costs for an hour, when it has said.
 	Price func(cluster string) (perNodeHour float64, known bool)
+	// Trust (optional) is the control plane's own record of the cluster: the
+	// chance a job it takes starts there, and the wait this job should
+	// expect given how the cluster's word has held up (nil when there is
+	// nothing to go on).
+	Trust func(cluster string, js jobspec.Jobspec) (trust float64, expectedWaitS *int, known bool)
 	// CanRun, when set, is asked whether this particular job may be put on a
 	// cluster that is otherwise placeable. An allocation that ends before the
 	// job would is the case it exists for.
@@ -537,6 +542,11 @@ func (m *Manager) evaluate(js jobspec.Jobspec) []matcher.Candidate {
 		if m.Wait != nil && cands[i].Feasible {
 			if s, known := m.Wait(cands[i].Cluster, js); known {
 				cands[i].EstWaitS = &s
+			}
+		}
+		if m.Trust != nil && cands[i].Feasible {
+			if t, expect, known := m.Trust(cands[i].Cluster, js); known {
+				cands[i].Trust, cands[i].ExpectedWaitS = &t, expect
 			}
 		}
 		if m.Price != nil && cands[i].Feasible {

@@ -14,15 +14,16 @@ It needs no server, no scheduler and no network:
 $ fluxq simulate --scenario examples/simulate/hpc-and-cloud.yaml
 SIMULATION (seed 1): real control plane and agents, made-up sites and work
 
-253 jobs over 13h36m0s of simulated time: 253 completed, 0 failed, 0 unfinished
-wait (arrival to start):   mean 15m34s   median 2m44s   95% under 1h13m14s   longest 3h8m25s
-turnaround (to finish):    mean 34m28s   median 21m57s   95% under 1h50m25s
-a site said "not now" 91 times; 91 of those were work handed back unstarted
-cost of our work: 314.75
+253 jobs over 13h5m0s of simulated time: 253 completed, 0 failed, 0 unfinished
+wait (arrival to start):   mean 16m40s   median 2m49s   95% under 1h16m51s   longest 2h43m45s
+turnaround (to finish):    mean 35m33s   median 24m42s   95% under 1h43m33s
+a site said "not now" 57 times; 57 of those were work handed back unstarted
+cost of our work: 317.93
 
-SITE   KIND       TOOK  RAN  HANDED BACK  MEDIAN WAIT  NODE-HOURS  COST    OTHERS' JOBS
-hpc    queue      102   102  0            22m9s        119.4       0.00    156
-cloud  on-demand  242   151  91           2m30s        209.8       314.75  0
+SITE   KIND       TOOK  RAN  HANDED BACK  MEDIAN WAIT  SAID / WAS        NODE-HOURS  COST    OTHERS' JOBS
+hpc    queue      112   112  0            22m30s       4h2m25s / 28m12s  117.3       0.00    149
+cloud  on-demand  198   141  57           2m29s        1m55s / 1m43s     212.0       317.93  0
+SAID / WAS: the mean wait the site estimated for the jobs that ran there, and the mean they had
 ```
 
 ## What is real and what is not
@@ -36,6 +37,8 @@ Real, and the same code that runs in production:
   key, its own `policy.json`, its signature and policy checks on every offer,
   its wait estimator and its options (`wait`, `decline_over_wait`,
   `return_after`);
+- the control plane's record of each site (its trust, and its correction to
+  the site's wait estimates), made from what the agents report;
 - every job: it is a Flux jobspec, signed, submitted, matched, offered,
   checked by the site, accepted, reported on and finished.
 
@@ -89,6 +92,10 @@ drain: 168h        # ... and the run may go on this much longer to finish it (de
 tick: 30s          # the agents' heartbeat interval, and the step of the clock (default 30s)
 scorer: default    # how sites are chosen, as `fluxq serve --scorer`: default | cost
 wait_value_per_hour: 0   # with scorer: cost, what an hour of starting sooner is worth (its --wait-value)
+trust: on          # the control plane keeps a record of what each site did and ranks on it (default on)
+trust_half_life: 30m     # how fast an outcome in that record stops counting (--trust-half-life)
+trust_window: 12         # how many of a site's last jobs the record holds (--trust-window)
+trust_floor: 0.25        # a site less likely than this to start a job is held (--trust-floor); -1 never holds
 
 sites:
   - name: hpc
@@ -157,11 +164,16 @@ from the first job kept.
 
 The summary is printed. `--out DIR` also writes:
 
-- `summary.json`: the same numbers, and one entry per site.
+- `summary.json`: the same numbers, and one entry per site. A site's entry
+  has `said_wait_s` and `held_s` (the mean wait the site estimated for the
+  jobs that ran there, and the mean they had; SAID / WAS in the table) and
+  its `standing`, the control plane's record of it when the run ended.
 - `jobs.jsonl`: one line per job, with when it arrived, what it asked for,
   where it ran, how long it waited from arrival to start, what it cost, how
   many times a site said "not now", and every time a site took it (`tried`)
-  with how that ended: `ran`, `returned`, `cancelled`.
+  with how that ended: `ran`, `returned`, `cancelled`. `weighed` is how the
+  sites stood when the job was last placed, best first: what each said its
+  wait was, what the control plane expected instead, and its trust.
 
 `--json` prints all of it to standard output instead. Times are seconds from
 the start of the run. `--seed N` overrides the scenario's seed, to repeat a

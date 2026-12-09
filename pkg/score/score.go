@@ -55,9 +55,10 @@ func (Default) Score(js jobspec.Jobspec, c matcher.Candidate) float64 {
 }
 
 // wait takes points off a cluster for how long the job would sit in its queue
-// before starting, by the cluster's own estimate. Two sites that are
-// otherwise equal are then no longer a coin toss: the job goes where it
-// starts sooner.
+// before starting. That is the cluster's own estimate, or, where the control
+// plane keeps a record of the cluster, its estimate corrected by that record
+// (matcher.Candidate.WaitS). Two sites that are otherwise equal are then no
+// longer a coin toss: the job goes where it starts sooner.
 //
 // The penalty grows with the wait and levels off: nothing for no wait, half
 // of waitWeight at waitHalfS, never more than waitWeight. So a long queue
@@ -70,10 +71,11 @@ const (
 )
 
 func wait(c matcher.Candidate) float64 {
-	if c.EstWaitS == nil || *c.EstWaitS <= 0 {
+	s, known := c.WaitS()
+	if !known || s <= 0 {
 		return 0
 	}
-	w := float64(*c.EstWaitS)
+	w := float64(s)
 	return -waitWeight * w / (w + waitHalfS)
 }
 
@@ -93,8 +95,9 @@ func ownedFree(c matcher.Candidate) float64 {
 //
 //   - what the site charges: its price per node-hour, times the job's nodes,
 //     times the hours the job asks for;
-//   - what the waiting costs: the site's own estimate of the wait, in hours,
-//     times WaitValuePerHour.
+//   - what the waiting costs: the wait expected at the site, in hours, times
+//     WaitValuePerHour. The wait is the site's own estimate, corrected by
+//     the control plane's record of the site where it keeps one.
 //
 // and the site with the smallest sum wins. WaitValuePerHour is the one knob:
 // what an hour of this work arriving sooner is worth, in the unit the sites
@@ -121,8 +124,8 @@ func (s Cost) terms(js jobspec.Jobspec, c matcher.Candidate) (price, waiting flo
 	if c.PricePerNodeHour != nil {
 		price = *c.PricePerNodeHour * float64(max(js.Nodes(), 1)) * hours
 	}
-	if c.EstWaitS != nil && *c.EstWaitS > 0 {
-		waiting = float64(*c.EstWaitS) / 3600 * s.WaitValuePerHour
+	if w, known := c.WaitS(); known && w > 0 {
+		waiting = float64(w) / 3600 * s.WaitValuePerHour
 	}
 	return price, waiting
 }
@@ -223,7 +226,7 @@ func RankWithTrace(s Scorer, js jobspec.Jobspec, cands []matcher.Candidate) (
 	for _, c := range feasible {
 		e := Ranking{Cluster: c.Cluster, Score: c.Score, Matched: c.Matched,
 			FreeNow: c.FreeNow, FreeNodes: c.FreeNodes, Offline: c.Offline, EstWaitS: c.EstWaitS,
-			PricePerNodeHour: c.PricePerNodeHour}
+			PricePerNodeHour: c.PricePerNodeHour, Trust: c.Trust, ExpectedWaitS: c.ExpectedWaitS}
 		if d, ok := s.(Explainer); ok {
 			e.Terms = d.Explain(js, c)
 		}
@@ -279,6 +282,10 @@ type Ranking struct {
 	// PricePerNodeHour is what the cluster says a node costs for an hour;
 	// nil when it gave none.
 	PricePerNodeHour *float64 `json:"price_per_node_hour,omitempty"`
+	// Trust and ExpectedWaitS are the control plane's own (see
+	// matcher.Candidate); ExpectedWaitS is what the wait was scored on.
+	Trust         *float64 `json:"trust,omitempty"`
+	ExpectedWaitS *int     `json:"expected_wait_s,omitempty"`
 }
 
 // Rejection is one cluster that could not run the job, and what it lacked.

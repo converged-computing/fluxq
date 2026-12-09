@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -208,9 +209,13 @@ func scenario(t *testing.T, body string) Scenario {
 // its instances do not come, and then runs on the cluster. Nothing fails and nothing is
 // charged. This is the whole path at once: the real manager, link, agents,
 // signatures and policy, with "returned" and "not now" between them.
+//
+// The control plane keeps no record of the sites here (trust: off), so that
+// every job takes the path. What the record changes is the next test.
 func TestWorkReturnsFromACloudWithNoCapacity(t *testing.T) {
 	sc := scenario(t, `
 seed: 3
+trust: off
 duration: 2h
 tick: 30s
 sites:
@@ -239,11 +244,135 @@ workload: {every: 6m, nodes: [1, 2], cores_per_node: 4, runtime: 10m}
 	}
 }
 
+// A cloud that starts nothing beside a cluster with a queue, with the control
+// plane keeping its record of what each site did with the work it took. The
+// first jobs find out that the cloud starts nothing; after that the cloud is
+// tried only now and then, less often the longer it has delivered nothing,
+// and the rest of the work goes straight to the cluster. (It is tried at all
+// because the cluster has a wait: with no wait anywhere else there would be
+// nothing to gain by finding out.)
+func TestACloudThatStartsNothingStopsBeingSentWork(t *testing.T) {
+	body := `
+seed: 3
+duration: 8h
+tick: 30s
+scorer: cost
+wait_value_per_hour: 100
+sites:
+  - name: hpc
+    kind: queue
+    nodes: 16
+    cores_per_node: 4
+    background: {every: 5m, nodes: [2, 4], runtime: 24m, limit_factor: 2}
+  - {name: cloud, kind: on-demand, nodes: 64, cores_per_node: 4, price_per_node_hour: 1,
+     startup: 1m, capacity: 0, give_up_after: 5m}
+workload: {every: 4m, nodes: [1, 2], cores_per_node: 4, runtime: 10m}
+`
+	without, err := Run(scenario(t, "trust: off"+body), Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	with, err := Run(scenario(t, body), Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, b := without.Summary, with.Summary
+	if a.Jobs != b.Jobs || b.Completed != b.Jobs || a.Returned < a.Jobs*3/4 {
+		t.Fatalf("without: %+v\nwith: %+v", a, b)
+	}
+	// Still tried (that is how a recovery would be found), but a small
+	// share of the work, and later tries are further apart than early ones.
+	if b.Returned < 3 || b.Returned*2 > a.Returned {
+		t.Errorf("handed back %d of %d jobs with the record, %d without; want a few, and under half", b.Returned, b.Jobs, a.Returned)
+	}
+	if b.Wait.Mean > a.Wait.Mean {
+		t.Errorf("mean wait %.0fs with the record, %.0fs without", b.Wait.Mean, a.Wait.Mean)
+	}
+	var tries []float64
+	for _, j := range with.Jobs {
+		for _, try := range j.Tried {
+			if try.Site == "cloud" {
+				tries = append(tries, try.AtS)
+			}
+		}
+	}
+	sort.Float64s(tries)
+	if n := len(tries); n < 4 || tries[n-1]-tries[n-2] <= tries[2]-tries[1] {
+		t.Errorf("the cloud was tried at %v; want the gaps to grow", tries)
+	}
+	st := b.Sites[1].Standing
+	if st == nil || st.Trust >= 1 || st.Kept != 0 || st.FailedInARow < 3 {
+		t.Errorf("the cloud's standing at the end: %+v", st)
+	}
+	if hpc := b.Sites[0].Standing; hpc == nil || hpc.Trust != 1 || hpc.Broken != 0 {
+		t.Errorf("the cluster's standing at the end: %+v", hpc)
+	}
+}
+
+// A cloud that works, stops for two hours, and works again. With the record
+// the outage costs a few jobs their time instead of every job that arrives
+// during it, and when it is over the cloud is found again and used.
+func TestAnOutageIsNoticedAndSoIsItsEnd(t *testing.T) {
+	body := `
+seed: 5
+duration: 8h
+tick: 30s
+scorer: cost
+wait_value_per_hour: 100
+sites:
+  - name: hpc
+    kind: queue
+    nodes: 16
+    cores_per_node: 4
+    background: {every: 5m, nodes: [2, 4], runtime: 24m, limit_factor: 2}
+  - {name: cloud, kind: on-demand, nodes: 64, cores_per_node: 4, price_per_node_hour: 1,
+     startup: 1m, give_up_after: 10m, outages: [{from: 3h, to: 5h}]}
+workload: {every: 4m, nodes: [1, 2], cores_per_node: 4, runtime: 10m}
+`
+	without, err := Run(scenario(t, "trust: off"+body), Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	with, err := Run(scenario(t, body), Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, b := without.Summary, with.Summary
+	if b.Completed != b.Jobs || a.Completed != a.Jobs {
+		t.Fatalf("without: %+v\nwith: %+v", a, b)
+	}
+	if a.Returned < 15 || b.Returned < 2 || b.Returned*2 > a.Returned {
+		t.Errorf("handed back %d jobs with the record, %d without; want a few, and under half", b.Returned, a.Returned)
+	}
+	// After the outage the cloud is back in use: most of the jobs that
+	// arrive in the last two hours run there.
+	late, cloud := 0, 0
+	for _, j := range with.Jobs {
+		if j.SubmitS > 6*3600 {
+			late++
+			if j.Site == "cloud" {
+				cloud++
+			}
+		}
+	}
+	if late < 10 || cloud*4 < late*3 {
+		t.Errorf("after the outage %d of %d jobs ran on the cloud; want most", cloud, late)
+	}
+	if b.Wait.Mean > a.Wait.Mean*1.1 {
+		t.Errorf("mean wait %.0fs with the record, %.0fs without", b.Wait.Mean, a.Wait.Mean)
+	}
+}
+
 // With nowhere else to go a job waits for the cloud and is offered to it
 // again when the time it asked for is up; once the outage is over it runs.
+//
+// This is each job's own retry, so the control plane keeps no record of the
+// site here (trust: off). With the record the site is held instead and four
+// jobs are handed back in place of every try by every job.
 func TestJobsWaitOutAnOutage(t *testing.T) {
 	sc := scenario(t, `
 seed: 5
+trust: off
 duration: 1h
 tick: 30s
 sites:

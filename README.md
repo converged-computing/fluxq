@@ -436,10 +436,14 @@ where it starts sooner, and `fluxq satisfy` shows the estimate it used.
 
 ```
 $ ./bin/fluxq satisfy --file examples/job-hostname.json
-CLUSTER          SCORE   FREE-NOW FREE   WAIT     MATCHED
-birch            0.75    true     4      0s
-hazel            -1.25   true     4      20m0s
+CLUSTER          SCORE   FREE-NOW FREE   WAIT     EXPECT   TRUST  PRICE   MATCHED
+birch            0.75    true     4      0s       0s       1.00   -
+hazel            -1.25   true     4      20m0s    20m0s    1.00   -
 ```
+
+WAIT is what the site said. EXPECT and TRUST are the control plane's own,
+from what it has seen the site do (below), and EXPECT is what the ranking
+uses.
 
 The estimate is conservative on purpose. It plays the queue forward first
 come, first served, on whole nodes, taking each job's time limit as its run
@@ -459,7 +463,7 @@ satisfy` shows it beside the wait.
 By default the price is only shown. Start the control plane with `--scorer
 cost` and it decides by it: for each site that could run a job it adds what
 the site would charge (price x nodes x the hours the job asks for) to what
-the waiting costs you (the site's estimate of the wait x `--wait-value`),
+the waiting costs you (the wait expected there x `--wait-value`),
 and sends the job where the sum is least.
 
 ```sh
@@ -469,6 +473,56 @@ fluxq serve ... --scorer cost --wait-value 20   # an hour of starting sooner is 
 `--wait-value` is the one knob. At 0 the cheapest site wins however long its
 queue; as it grows, paying to start sooner wins for more and more jobs. A
 site that states no price is taken to cost nothing.
+
+### Trust: what a site did, against what it said
+
+A site's wait estimate and its taking of a job are both promises, and
+neither can be checked in advance. A cloud takes a job and has no capacity
+for it; a scheduler's estimate is built on time limits nobody reaches. So
+the control plane checks afterwards, by its own clock, and keeps a short
+record for each site: the last twelve jobs it took, whether each started or
+came back unstarted (handed back, never answered, or lost with the agent),
+how long a job that came back had been there, and for each that started the
+wait the site had estimated beside the wait it had.
+
+From that record it works out two things, and ranks on them in place of the
+site's word:
+
+- **the chance a job sent there now starts** (TRUST). A run of failures at a
+  site that otherwise delivers is read as an outage, and an outage that has
+  lasted a while is expected to last about as long again.
+- **whether the site is sent work at all.** When that chance is under one in
+  four (`--trust-floor`) the site is *held*: nothing is sent there, however
+  long the queue anywhere else, and `fluxq satisfy` says why. One job at a
+  time is risked on it to find out whether it has recovered, at gaps that
+  grow with how long it has been failing (between a quarter of an hour and
+  an hour at the defaults), and the first job it starts ends the hold.
+- **failing before the site says so.** A job that a site took and has not
+  started, for more than twice as long as any job it lately started took
+  (or twice the wait the site itself estimated, if longer), counts as a
+  failure while it stays unstarted. A cloud whose instances come up in two
+  minutes is seen to have stopped after about five, not when it gives up.
+- **the wait to expect** (EXPECT): the site's estimate, scaled by how its
+  estimates have turned out, plus the time a job should expect to lose to
+  work coming back. A site that says "no wait" and hands back half of what
+  it takes after ten minutes is expected to cost ten minutes.
+
+A site that declines a job has broken nothing (it said no before the job
+lost any time), and a job that ran and failed is not held against the site.
+Nothing a site says about itself can raise its standing. `fluxq agents`
+shows each site's record:
+
+```
+AGENT         CLUSTER  ...  TRUST                                        STATUS
+agt_3kZ...    cloud    ...  0.21 (started 9 of its last 12; waits x1.00)  ok
+agt_9pQ...    hazel    ...  1.00 (started 12 of its last 12; waits x0.31) ok
+```
+
+`fluxq serve --trust-half-life 30m --trust-window 12 --trust-floor 0.25`
+are the settings (how fast an outcome stops counting, how many are kept,
+and below what chance a site is held). `--trust-floor 0` never holds a
+site; `--trust-half-life 0` keeps no record and ranks on what sites say
+alone.
 
 ### The agent's options file
 

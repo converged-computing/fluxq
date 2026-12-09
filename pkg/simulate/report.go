@@ -8,9 +8,11 @@ import (
 	"text/tabwriter"
 	"time"
 
+	"github.com/converged-computing/fluxq/pkg/agentlink"
 	"github.com/converged-computing/fluxq/pkg/manager"
 	"github.com/converged-computing/fluxq/pkg/protocol"
 	"github.com/converged-computing/fluxq/pkg/queue"
+	"github.com/converged-computing/fluxq/pkg/score"
 )
 
 // Result is what a run produced. Times are seconds from the start of the run.
@@ -41,6 +43,20 @@ type JobResult struct {
 	NotNow int    `json:"not_now"`
 	Tried  []Try  `json:"tried"`
 	Note   string `json:"note,omitempty"`
+	// Weighed is how the sites stood when the job was last placed, best
+	// first: what each said, and what the control plane made of it.
+	Weighed []Weighed `json:"weighed,omitempty"`
+}
+
+// Weighed is one site as the control plane saw it when it placed a job.
+type Weighed struct {
+	Site  string  `json:"site"`
+	Score float64 `json:"score"`
+	// SaidWaitS is the site's own estimate of the job's wait. ExpectedWaitS
+	// and Trust are the control plane's, from its record of the site.
+	SaidWaitS     *int     `json:"said_wait_s,omitempty"`
+	ExpectedWaitS *int     `json:"expected_wait_s,omitempty"`
+	Trust         *float64 `json:"trust,omitempty"`
 }
 
 // Try is one time a site accepted a job.
@@ -113,9 +129,18 @@ type SiteResult struct {
 	Wait Stats `json:"wait_s"`
 	// OtherJobs is how many of other users' jobs arrived here meanwhile.
 	OtherJobs int `json:"other_jobs"`
+	// SaidWaitS and HeldS compare the site's word with what happened, over
+	// the jobs that ran here and had been given an estimate: the mean wait
+	// the site estimated when each was offered, and the mean time each was
+	// at the site before it started.
+	SaidWaitS float64 `json:"said_wait_s"`
+	HeldS     float64 `json:"held_s"`
+	// Standing is the control plane's record of the site when the run
+	// ended; absent with trust: off.
+	Standing *agentlink.Standing `json:"standing,omitempty"`
 }
 
-func report(sc Scenario, m *manager.Manager, sites []*simSite, arrivals []Arrival, ids []string, ran time.Duration, ticks int) *Result {
+func report(sc Scenario, m *manager.Manager, link *agentlink.Link, sites []*simSite, arrivals []Arrival, ids []string, ran time.Duration, ticks int) *Result {
 	since := func(t time.Time) float64 { return round(t.Sub(Epoch).Seconds()) }
 	type attempt struct {
 		site string
@@ -130,6 +155,7 @@ func report(sc Scenario, m *manager.Manager, sites []*simSite, arrivals []Arriva
 	res := &Result{Summary: Summary{Jobs: len(arrivals), SimulatedS: round(ran.Seconds()), Ticks: ticks}}
 	var waits, turns []float64
 	siteWaits := map[string][]float64{}
+	said, held, timed := map[string]float64{}, map[string]float64{}, map[string]int{}
 	for i, a := range arrivals {
 		j, _ := m.Queue.Get(ids[i])
 		r := JobResult{ID: ids[i], SubmitS: round(a.At.Seconds()), Nodes: a.Nodes, LimitS: a.Limit.Seconds(), RunS: a.Run.Seconds(),
@@ -148,6 +174,15 @@ func report(sc Scenario, m *manager.Manager, sites []*simSite, arrivals []Arriva
 			res.Summary.Unfinished++
 		}
 		res.Summary.NotNow += j.Deferrals
+		decision, _ := j.Decision.(score.Trace)
+		for _, c := range decision.Ranked {
+			wd := Weighed{Site: c.Cluster, Score: round(c.Score), SaidWaitS: c.EstWaitS, ExpectedWaitS: c.ExpectedWaitS}
+			if c.Trust != nil {
+				t := round(*c.Trust)
+				wd.Trust = &t
+			}
+			r.Weighed = append(r.Weighed, wd)
+		}
 		list := tried[ids[i]]
 		sort.SliceStable(list, func(x, y int) bool { return list[x].j.submit.Before(list[y].j.submit) })
 		for _, t := range list {
@@ -172,6 +207,16 @@ func report(sc Scenario, m *manager.Manager, sites []*simSite, arrivals []Arriva
 			}
 			r.Tried = append(r.Tried, try)
 		}
+		// What each site had estimated, from the control plane's own record
+		// of the attempt that ran.
+		for n := 1; n <= j.Reschedules+j.Deferrals+1; n++ {
+			if w, ok := link.Store.GetWork(ids[i], n); ok && w.EstWaitS != nil && w.Cluster == r.Site && len(r.Tried) > 0 &&
+				(w.State == queue.Completed || w.State == queue.Failed || w.State == queue.Running) {
+				said[r.Site] += float64(*w.EstWaitS)
+				held[r.Site] += r.Tried[len(r.Tried)-1].HeldS
+				timed[r.Site]++
+			}
+		}
 		r.Cost = round(r.Cost)
 		if r.WaitS != nil {
 			waits = append(waits, *r.WaitS)
@@ -187,6 +232,14 @@ func report(sc Scenario, m *manager.Manager, sites []*simSite, arrivals []Arriva
 		rec := s.be.record()
 		sr := SiteResult{Name: s.spec.Name, Kind: s.spec.Kind, Took: len(rec.ours), NodeHours: round(rec.nodeSeconds / 3600),
 			Cost: round(rec.cost), OtherJobs: rec.background, Wait: stats(siteWaits[s.spec.Name])}
+		if n := timed[s.spec.Name]; n > 0 {
+			sr.SaidWaitS, sr.HeldS = round(said[s.spec.Name]/float64(n)), round(held[s.spec.Name]/float64(n))
+		}
+		if st, ok := link.Standing(s.spec.Name, 0); ok {
+			st.ExpectedWaitS = nil
+			st.Trust, st.WaitFactor = round(st.Trust), round(st.WaitFactor)
+			sr.Standing = &st
+		}
 		for _, j := range rec.ours {
 			if !j.start.IsZero() {
 				sr.Ran++
@@ -229,11 +282,12 @@ func (r *Result) Text() string {
 	fmt.Fprintf(&b, "a site said \"not now\" %d times; %d of those were work handed back unstarted\n", s.NotNow, s.Returned)
 	fmt.Fprintf(&b, "cost of our work: %.2f\n\n", s.Cost)
 	w := tabwriter.NewWriter(&b, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(w, "SITE\tKIND\tTOOK\tRAN\tHANDED BACK\tMEDIAN WAIT\tNODE-HOURS\tCOST\tOTHERS' JOBS")
+	fmt.Fprintln(w, "SITE\tKIND\tTOOK\tRAN\tHANDED BACK\tMEDIAN WAIT\tSAID / WAS\tNODE-HOURS\tCOST\tOTHERS' JOBS")
 	for _, x := range s.Sites {
-		fmt.Fprintf(w, "%s\t%s\t%d\t%d\t%d\t%s\t%.1f\t%.2f\t%d\n", x.Name, x.Kind, x.Took, x.Ran, x.Returned,
-			clockText(x.Wait.Median), x.NodeHours, x.Cost, x.OtherJobs)
+		fmt.Fprintf(w, "%s\t%s\t%d\t%d\t%d\t%s\t%s / %s\t%.1f\t%.2f\t%d\n", x.Name, x.Kind, x.Took, x.Ran, x.Returned,
+			clockText(x.Wait.Median), clockText(x.SaidWaitS), clockText(x.HeldS), x.NodeHours, x.Cost, x.OtherJobs)
 	}
 	w.Flush()
+	b.WriteString("SAID / WAS: the mean wait the site estimated for the jobs that ran there, and the mean they had\n")
 	return b.String()
 }

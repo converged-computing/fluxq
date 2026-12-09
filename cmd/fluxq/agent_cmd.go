@@ -152,7 +152,7 @@ func runAgents(args []string) error {
 		return err
 	}
 	tw := tabwriter.NewWriter(os.Stdout, 0, 2, 2, ' ', 0)
-	fmt.Fprintln(tw, "AGENT\tCLUSTER\tMANAGER\tKIND\tKEY\tLAST SEEN\tSTATUS")
+	fmt.Fprintln(tw, "AGENT\tCLUSTER\tMANAGER\tKIND\tKEY\tLAST SEEN\tTRUST\tSTATUS")
 	for _, a := range infos {
 		kind := "shared"
 		if a.Owned {
@@ -162,8 +162,14 @@ func runAgents(args []string) error {
 		if !a.Placeable {
 			status = a.Why
 		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s ago\t%s\n", a.ID, a.Cluster, a.Manager, kind, a.Key,
-			time.Since(a.LastSeen).Round(time.Second), status)
+		// TRUST is the chance a job sent to the site now starts there, with
+		// the counts behind it and what its wait estimates are multiplied by.
+		trust := "-"
+		if s := a.Standing; s != nil {
+			trust = fmt.Sprintf("%.2f (started %d of its last %d; waits x%.2f)", s.Trust, s.Kept, s.Kept+s.Broken, s.WaitFactor)
+		}
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s ago\t%s\t%s\n", a.ID, a.Cluster, a.Manager, kind, a.Key,
+			time.Since(a.LastSeen).Round(time.Second), trust, status)
 		// An allocation the agent holds is listed under it, as the cluster
 		// it is in the fleet.
 		for _, al := range a.Allocations {
@@ -176,7 +182,7 @@ func runAgents(args []string) error {
 			} else {
 				status = "waiting for the site to start it"
 			}
-			fmt.Fprintf(tw, "  └ %s\t%s\t%s\t%s\t\t\t%s\n", al.Native, protocol.AllocCluster(a.Cluster, al.Alloc), a.Manager, "owned", status)
+			fmt.Fprintf(tw, "  └ %s\t%s\t%s\t%s\t\t\t\t%s\n", al.Native, protocol.AllocCluster(a.Cluster, al.Alloc), a.Manager, "owned", status)
 		}
 	}
 	return tw.Flush()

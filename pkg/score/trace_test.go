@@ -262,3 +262,36 @@ func TestCostWeighsPriceAgainstWaiting(t *testing.T) {
 		t.Errorf("no duration: %v, want -3", got)
 	}
 }
+
+// Where the control plane has its own expectation of a site's wait, both
+// scorers go by that and not by what the site said.
+func TestScorersGoByTheExpectedWaitOverTheSaidOne(t *testing.T) {
+	js := jobspec.New("j", "", []string{"x"}, 1, 1, time.Hour, nil)
+	none, tenMin, hour := 0, 600, 3600
+	trust := 0.2
+	// "quick" says it has no wait, and has been handing work back: the
+	// control plane expects an hour. "steady" says ten minutes and is taken
+	// at its word.
+	quick := matcher.Candidate{Cluster: "quick", Feasible: true, EstWaitS: &none, ExpectedWaitS: &hour, Trust: &trust}
+	steady := matcher.Candidate{Cluster: "steady", Feasible: true, EstWaitS: &tenMin}
+	for _, s := range []score.Scorer{score.Default{}, score.Cost{WaitValuePerHour: 10}} {
+		ranked, tr := score.RankWithTrace(s, js, []matcher.Candidate{quick, steady})
+		if ranked[0].Cluster != "steady" {
+			t.Errorf("%s: chose %s on what it said, over its record", s.Name(), ranked[0].Cluster)
+		}
+		for _, r := range tr.Ranked {
+			if r.Cluster == "quick" && (r.Trust == nil || *r.Trust != 0.2 || r.ExpectedWaitS == nil || *r.ExpectedWaitS != 3600 || *r.EstWaitS != 0) {
+				t.Errorf("%s: the trace does not show what was said beside what was expected: %+v", s.Name(), r)
+			}
+		}
+	}
+	if w, known := quick.WaitS(); !known || w != 3600 {
+		t.Errorf("WaitS: %d %v", w, known)
+	}
+	if w, known := steady.WaitS(); !known || w != 600 {
+		t.Errorf("WaitS: %d %v", w, known)
+	}
+	if _, known := (matcher.Candidate{}).WaitS(); known {
+		t.Error("WaitS: known for a site that said nothing and has no record")
+	}
+}

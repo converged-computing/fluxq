@@ -52,6 +52,8 @@ type Agent struct {
 	// Paused is what the agent last said: the site has asked it to take no
 	// new work for now.
 	Paused bool `json:",omitempty"`
+	// Trust is what we have seen the site do with the work it took.
+	Trust Trust
 }
 
 func (a Agent) HasScope(s string) bool {
@@ -84,6 +86,13 @@ type Work struct {
 	// needs a cancel; one the agent rejected does not.
 	Answered        bool
 	CancelRequested bool
+
+	// For the site's record (Trust): when it accepted, the wait it had
+	// estimated for a job of this size when the offer was made, and whether
+	// this attempt has been counted for or against it.
+	AcceptedAt time.Time `json:",omitempty"`
+	EstWaitS   *int      `json:",omitempty"`
+	Judged     bool      `json:",omitempty"`
 }
 
 // Record is one line of the audit trail: every offer, answer and refusal.

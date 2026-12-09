@@ -59,7 +59,28 @@ type Candidate struct {
 	// PricePerNodeHour is what the cluster itself says one of its nodes
 	// costs for an hour. Nil when it has not said.
 	PricePerNodeHour *float64 `json:"price_per_node_hour,omitempty"`
-	Score            float64  `json:"score"`
+	// Trust and ExpectedWaitS are the control plane's own, from what it has
+	// seen the cluster do with work it took (agentlink.Trust). Trust is the
+	// chance a job the cluster takes starts there. ExpectedWaitS is its wait
+	// estimate corrected by how its estimates have turned out, plus the time
+	// a job should expect to lose to work handed back. Nil where no record is
+	// kept.
+	Trust         *float64 `json:"trust,omitempty"`
+	ExpectedWaitS *int     `json:"expected_wait_s,omitempty"`
+	Score         float64  `json:"score"`
+}
+
+// WaitS is how long the job is expected to wait at the cluster, in seconds:
+// the control plane's own expectation where it has one, otherwise what the
+// cluster said.
+func (c Candidate) WaitS() (int, bool) {
+	if c.ExpectedWaitS != nil {
+		return *c.ExpectedWaitS, true
+	}
+	if c.EstWaitS != nil {
+		return *c.EstWaitS, true
+	}
+	return 0, false
 }
 
 // The match seam is split along the line between what the control plane can

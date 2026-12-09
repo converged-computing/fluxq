@@ -60,6 +60,9 @@ func serve(args []string, done <-chan struct{}) error {
 	matcherKind := fs.String("matcher", "", "engine that allocates on clusters we own: "+engineHelp+" (default: fluxion when compiled in, else sim)")
 	feasibilityKind := fs.String("feasibility", "", "engine that decides where a job could run, when it should differ from --matcher: matchbox[:quotient|twostage|exhaustive] | "+engineHelp)
 	scorerKind := fs.String("scorer", "default", "how to choose between the clusters a job could run on: default (fit, then the shorter wait) | cost (least price plus the cost of waiting; see --wait-value)")
+	trustHalfLife := fs.Duration("trust-half-life", agentlink.DefaultTrustHalfLife, "how fast what was seen of a site stops counting: a job a site took and did not start, or a wait that was not what it estimated, counts for half after this long. 0 keeps no record and ranks sites on what they say alone")
+	trustWindow := fs.Int("trust-window", agentlink.DefaultTrustWindow, "how many of the jobs a site last took its record holds. Fewer notices a site that stops delivering sooner, and is swayed more by one bad job")
+	trustFloor := fs.Float64("trust-floor", agentlink.DefaultTrustFloor, "a site where a job is less likely than this to start is held: sent no work, except one job now and then to find out whether it has recovered. 0 never holds a site")
 	waitValue := fs.Float64("wait-value", 0, "with --scorer cost: what an hour of a job starting sooner is worth, in the unit sites price in. 0 always takes the cheapest site")
 	dev := fs.Bool("dev", false, "dev/demo mode: dispatch every registered cluster through the emulator (no real backend, token, or cluster needed)")
 	_ = fs.Parse(args)
@@ -209,7 +212,22 @@ func serve(args []string, done <-chan struct{}) error {
 		if !useTLS && !*insecureHTTP {
 			return fmt.Errorf("hardened mode needs TLS: pass --tls-cert/--tls-key or --tls-auto DIR (or --insecure-http for localhost testing)")
 		}
-		link := agentlink.New(linkStore, agentlink.Config{HeartbeatInterval: *heartbeat, StaleAfter: *offlineAfter, LostAfter: *lostAfter})
+		// The flag's 0 is "no record"; the link's 0 is "the default".
+		trust := *trustHalfLife
+		if trust < 0 || *trustWindow < 1 {
+			return errors.New("--trust-half-life cannot be negative, and --trust-window is at least 1")
+		}
+		if trust == 0 {
+			trust = -1
+		}
+		floor := *trustFloor
+		if floor < 0 || floor >= 1 {
+			return errors.New("--trust-floor is a chance: at least 0 and below 1")
+		}
+		if floor == 0 {
+			floor = -1
+		}
+		link := agentlink.New(linkStore, agentlink.Config{HeartbeatInterval: *heartbeat, StaleAfter: *offlineAfter, LostAfter: *lostAfter, TrustHalfLife: trust, TrustWindow: *trustWindow, TrustFloor: floor})
 		link.Logger = logger
 		agentlink.Wire(link, m)
 		if err := link.Restore(); err != nil {

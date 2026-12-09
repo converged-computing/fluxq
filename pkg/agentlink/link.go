@@ -41,6 +41,16 @@ type Config struct {
 	// LostAfter: with no sync for this long, work the agent held is declared
 	// lost and replanned (default 8 heartbeats).
 	LostAfter time.Duration
+	// TrustWindow is how many of the jobs a site last took are remembered,
+	// and TrustHalfLife how fast each of them stops counting (see Trust).
+	// Defaults: 12 jobs, 30 minutes. A negative TrustHalfLife keeps no
+	// record, and sites are then ranked on what they say alone.
+	TrustWindow   int
+	TrustHalfLife time.Duration
+	// TrustFloor: a site where a job is less likely than this to start is
+	// held, and sent nothing but an occasional job to find out whether it
+	// has recovered. Default 0.25; negative never holds a site.
+	TrustFloor float64
 }
 
 func (c Config) withDefaults() Config {
@@ -56,6 +66,16 @@ func (c Config) withDefaults() Config {
 	if c.LostAfter <= 0 {
 		c.LostAfter = 8 * c.HeartbeatInterval
 	}
+	if c.TrustHalfLife == 0 {
+		c.TrustHalfLife = DefaultTrustHalfLife
+	}
+	if c.TrustFloor == 0 {
+		c.TrustFloor = DefaultTrustFloor
+	}
+	if c.TrustWindow <= 0 {
+		c.TrustWindow = DefaultTrustWindow
+	}
+	c.TrustWindow = min(c.TrustWindow, maxTrustWindow)
 	if c.LostAfter < c.StaleAfter {
 		c.LostAfter = c.StaleAfter // work is never given up on while new work is still being sent
 	}
@@ -106,15 +126,27 @@ type Link struct {
 	allocs map[string]*allocation
 	heard  map[string]bool
 	wake   map[string]chan struct{} // agent id -> closed when something is queued
+	// open is the work each agent's site has taken or been offered and has
+	// not started, with when (see late). Memory only.
+	open map[string]map[workKey]openJob
 }
 
 func New(store Store, cfg Config) *Link {
 	return &Link{Store: store, cfg: cfg.withDefaults(),
 		slice: map[string]string{}, wake: map[string]chan struct{}{},
-		allocs: map[string]*allocation{}, heard: map[string]bool{}}
+		allocs: map[string]*allocation{}, heard: map[string]bool{}, open: map[string]map[workKey]openJob{}}
 }
 
 func (l *Link) Config() Config { return l.cfg }
+
+// putWork stores a work record and keeps the list of what is out at each
+// site in step with it. l.mu is held.
+func (l *Link) putWork(w Work) error {
+	if a, ok := l.Store.GetAgent(w.Agent); ok {
+		l.track(w, a.Cluster)
+	}
+	return l.Store.PutWork(w)
+}
 
 func (l *Link) now() time.Time {
 	if l.Now != nil {
@@ -391,6 +423,12 @@ func (l *Link) Wait(cluster string, nodes int) (seconds int, known bool) {
 	if !ok || al != nil {
 		return 0, false
 	}
+	return waitOf(a, nodes)
+}
+
+// waitOf reads a wait for a job of this many nodes out of what an agent last
+// reported.
+func waitOf(a Agent, nodes int) (seconds int, known bool) {
 	best := -1
 	for i, b := range a.ETABuckets {
 		if b.Partition != "" || b.Nodes < nodes {
@@ -413,6 +451,10 @@ func (l *Link) Placeable(cluster string) (bool, string) {
 	l.mu.Lock()
 	a, _, al, ok := l.route(cluster)
 	_, haveSlice := l.slice[a.ID]
+	var held reading
+	if ok && al == nil && l.trustOn() {
+		held = l.read(a)
+	}
 	l.mu.Unlock()
 	if !ok {
 		return true, ""
@@ -434,6 +476,10 @@ func (l *Link) Placeable(cluster string) (bool, string) {
 	}
 	if a.Paused {
 		return false, "paused at the site (`fluxq agent resume` there to take work again)"
+	}
+	if held.Held {
+		return false, fmt.Sprintf("held: it has not been starting the work it takes (%d in a row); one job is tried there again at %s",
+			held.Streak, held.NextTry.UTC().Format(time.RFC3339))
 	}
 	return true, ""
 }
@@ -845,13 +891,14 @@ func (l *Link) applyReliable(a *Agent, env protocol.Envelope) error {
 			if rank(w.State) == 3 {
 				l.queueCancel(&w, "superseded")
 			}
-			return l.Store.PutWork(w)
+			return l.putWork(w)
 		}
 		w.State, w.Answered = queue.Pending, true
 		w.Note = fmt.Sprintf("accepted by %s as %s", a.Cluster, m.Native)
 		w.UpdatedAt = l.now().UTC()
+		w.AcceptedAt = w.UpdatedAt
 		l.audit(Record{Kind: "accept", Agent: a.ID, Work: m.Work, Attempt: m.Attempt, Seq: env.Seq, Detail: "native=" + m.Native})
-		return l.Store.PutWork(w)
+		return l.putWork(w)
 
 	case protocol.TypeReject:
 		if !a.HasScope(protocol.ScopeAcceptWork) {
@@ -877,7 +924,7 @@ func (l *Link) applyReliable(a *Agent, env protocol.Envelope) error {
 			w.Note = queue.PausedNote + a.Cluster + " is paused at the site; the job waits for it"
 		}
 		w.UpdatedAt = l.now().UTC()
-		return l.Store.PutWork(w)
+		return l.putWork(w)
 
 	case protocol.TypeUpdate:
 		if !a.HasScope(protocol.ScopeReport) {
@@ -925,12 +972,26 @@ func (l *Link) applyReliable(a *Agent, env protocol.Envelope) error {
 		if rank(w.State) == 3 || rank(st) < rank(w.State) {
 			return nil // already over, or older than what we know
 		}
+		// What the site did with the job is set against what it said (Trust).
+		// The times are ours: when we heard, not when the site says it was.
+		switch {
+		case m.State == protocol.WorkReturned:
+			l.broken(a, &w, l.now().Sub(w.OfferedAt))
+		case st == queue.Running:
+			since := w.AcceptedAt
+			if since.IsZero() {
+				since = w.OfferedAt
+			}
+			l.kept(a, &w, l.now().Sub(since), true)
+		case st == queue.Completed || st == queue.Failed:
+			l.kept(a, &w, 0, false) // it ran, and how long it waited was not seen
+		}
 		w.State, w.Note, w.Exit = st, note, m.Exit
 		if m.Native != "" {
 			w.Native = m.Native
 		}
 		w.UpdatedAt = l.now().UTC()
-		return l.Store.PutWork(w)
+		return l.putWork(w)
 	}
 	// An agent may be newer than this control plane. Skipping a type we do
 	// not know keeps the stream moving; refusing it would stall every message
@@ -993,6 +1054,13 @@ func (l *Link) queueCancel(w *Work, reason string) {
 // Offer queues one attempt for the cluster's agent. It is idempotent on
 // (work, attempt): a retried dispatch does not make a second offer.
 func (l *Link) Offer(cluster, work string, attempt int, signed *identity.SignedJobspec) (Work, error) {
+	return l.OfferSized(cluster, work, attempt, signed, 0)
+}
+
+// OfferSized is Offer for a job known to ask for this many nodes. The wait
+// the site last estimated for a job of that size is kept with the attempt, to
+// be set against how long the job does wait (Trust).
+func (l *Link) OfferSized(cluster, work string, attempt int, signed *identity.SignedJobspec, nodes int) (Work, error) {
 	if signed == nil {
 		return Work{}, errors.New("work for a site agent must be signed by the user; submit with a key")
 	}
@@ -1011,10 +1079,24 @@ func (l *Link) Offer(cluster, work string, attempt int, signed *identity.SignedJ
 	now := l.now().UTC()
 	w := Work{Work: work, Attempt: attempt, Agent: a.ID, Cluster: cluster, State: queue.Offered,
 		Note: "offered to " + cluster, OfferedAt: now, ExpiresAt: now.Add(l.cfg.OfferTTL), UpdatedAt: now}
+	if est, said := waitOf(a, nodes); said && nodes > 0 && target == protocol.TargetShared {
+		w.EstWaitS = &est
+	}
+	// A job sent to a site that has just been failing is how we find out
+	// whether it still is. One at a time: the clock to the next starts now.
+	if l.trustOn() && target == protocol.TargetShared {
+		// With nothing against the site this job is not finding anything out.
+		if r := a.Trust.at(now, l.cfg, l.late(a, now)); r.Streak > 0 || !r.NextTry.IsZero() {
+			a.Trust.ProbeAt = now
+			if err := l.Store.PutAgent(a); err != nil {
+				return Work{}, err
+			}
+		}
+	}
 	// The record goes first. If we stop between the two writes the offer was
 	// never sent and simply expires; the other order could send an offer whose
 	// answer we would not recognize.
-	if err := l.Store.PutWork(w); err != nil {
+	if err := l.putWork(w); err != nil {
 		return Work{}, err
 	}
 	seq, err := l.enqueue(a.ID, protocol.TypeOffer, protocol.Offer{Work: work, Attempt: attempt,
@@ -1056,7 +1138,16 @@ func (l *Link) Status(work string, attempt int) (Work, error) {
 	}
 	w.UpdatedAt = now.UTC()
 	l.audit(Record{Kind: "timeout", Agent: w.Agent, Work: work, Attempt: attempt, Detail: w.Note})
-	return w, l.Store.PutWork(w)
+	// A site that left an offer unanswered, or went silent holding a job it
+	// had not started, did not do what it was relied on to do. An allocation
+	// that ended is not the site breaking its word.
+	if ok && !a.Revoked && w.Cluster == a.Cluster {
+		l.broken(&a, &w, now.Sub(w.OfferedAt))
+		if err := l.Store.PutAgent(a); err != nil {
+			return w, err
+		}
+	}
+	return w, l.putWork(w)
 }
 
 // How long a site that said "not now" is left alone when it gave no time of
@@ -1102,5 +1193,5 @@ func (l *Link) Cancel(work string, attempt int, reason string) error {
 		return nil // nobody to tell
 	}
 	l.queueCancel(&w, reason)
-	return l.Store.PutWork(w)
+	return l.putWork(w)
 }

@@ -54,7 +54,7 @@ func (d *Driver) Submit(graph.ClusterGraph, cluster.Content) (string, error) {
 // at a site.
 func (d *Driver) SubmitJob(target graph.ClusterGraph, j queue.Job) (string, queue.State, error) {
 	attempt := j.Reschedules + j.Deferrals + 1
-	w, err := d.Link.Offer(target.ID, j.ID, attempt, j.Signed)
+	w, err := d.Link.OfferSized(target.ID, j.ID, attempt, j.Signed, max(j.Spec.Nodes(), 1))
 	if err != nil {
 		return "", "", err
 	}

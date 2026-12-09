@@ -429,6 +429,8 @@ func runSatisfy(args []string) error {
 		Offline   string   `json:"offline"`
 		EstWaitS  *int     `json:"est_wait_s"`
 		Price     *float64 `json:"price_per_node_hour"`
+		Trust     *float64 `json:"trust"`
+		Expect    *int     `json:"expected_wait_s"`
 	}
 	if err := json.Unmarshal(out, &cands); err != nil {
 		return err
@@ -438,13 +440,15 @@ func runSatisfy(args []string) error {
 		return nil
 	}
 	// WAIT is the site's own estimate of how long the job would queue there,
-	// and PRICE what it says a node costs for an hour.
-	fmt.Printf("%-16s %-7s %-8s %-6s %-8s %-7s %s\n", "CLUSTER", "SCORE", "FREE-NOW", "FREE", "WAIT", "PRICE", "MATCHED")
+	// and PRICE what it says a node costs for an hour. TRUST and EXPECT are
+	// ours: how often the site has started what it took, and the wait we
+	// expect given its record, which is what the ranking uses.
+	fmt.Printf("%-16s %-7s %-8s %-6s %-8s %-8s %-6s %-7s %s\n", "CLUSTER", "SCORE", "FREE-NOW", "FREE", "WAIT", "EXPECT", "TRUST", "PRICE", "MATCHED")
 	for _, c := range cands {
 		if c.Offline != "" {
 			// Could run there, but nothing can be sent now; what it last
 			// reported is not shown as if it were current.
-			fmt.Printf("%-16s %-7s %-8s %-6s %-8s %-7s %s\n", c.Cluster, "-", "-", "-", "-", "-", c.Offline)
+			fmt.Printf("%-16s %-7s %-8s %-6s %-8s %-8s %-6s %-7s %s\n", c.Cluster, "-", "-", "-", "-", "-", "-", "-", c.Offline)
 			continue
 		}
 		wait := "-"
@@ -455,7 +459,14 @@ func runSatisfy(args []string) error {
 		if c.Price != nil {
 			price = strconv.FormatFloat(*c.Price, 'f', -1, 64)
 		}
-		fmt.Printf("%-16s %-7.2f %-8v %-6d %-8s %-7s %s\n", c.Cluster, c.Score, c.FreeNow, c.FreeNodes, wait, price, strings.Join(c.Matched, ","))
+		expect, trust := "-", "-"
+		if c.Expect != nil {
+			expect = (time.Duration(*c.Expect) * time.Second).String()
+		}
+		if c.Trust != nil {
+			trust = strconv.FormatFloat(*c.Trust, 'f', 2, 64)
+		}
+		fmt.Printf("%-16s %-7.2f %-8v %-6d %-8s %-8s %-6s %-7s %s\n", c.Cluster, c.Score, c.FreeNow, c.FreeNodes, wait, expect, trust, price, strings.Join(c.Matched, ","))
 	}
 	return nil
 }
