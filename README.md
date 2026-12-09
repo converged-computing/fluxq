@@ -524,6 +524,28 @@ and below what chance a site is held). `--trust-floor 0` never holds a
 site; `--trust-half-life 0` keeps no record and ranks on what sites say
 alone.
 
+### When a job fails: the site says what next
+
+A job that started and failed is not always the job's fault, and only the
+site can tell. So the site's agent says, with the failure, what it advises:
+
+- **stop**: the program exited badly, or ran out of the time it asked for.
+  Running it again would repeat it. The job is failed, as before.
+- **here**: the scheduler ended the job because of something under it (with
+  Flux, an `exec` exception: a node or broker lost). The remedy is at the
+  site, so the site applies it: the agent starts the job again itself, as
+  a new job in the same attempt, and tells the control plane that it has
+  and why. Nothing is placed again.
+- **elsewhere**: that has now happened twice, or the site could not keep
+  the job's resources. The site is struck off for this job and it is placed
+  on another; with no other, it fails and the note says why.
+
+Every report of a failure says why, as far as the site can tell (`exit`,
+`timeout`, `node`, `alloc`). A start the site makes itself is spent from
+the same allowance as any other: one signature starts a job at one site at
+most four times. When that is used up the site advises elsewhere. Only the Flux backend reads a cause so
+far; Slurm and Kubernetes sites always advise stop.
+
 ### The agent's options file
 
 [docs/agent.md](docs/agent.md) is the short guide to starting an agent, with

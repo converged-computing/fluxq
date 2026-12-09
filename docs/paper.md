@@ -951,6 +951,78 @@ built:
    code and a line of detail today), and a rule for which reasons count
    against a site's record.
 
+### A failed job: the site says what next [built 2026-12-09, tested on real Flux]
+
+vsoch: "a failed job to a dispatched cluster should have the local agent
+decide to report to the control plane what to do next." Built as the third
+of the three ways listed above, in its simplest form.
+
+- The agent's failure report carries advice (`Update.Next`): `stop` (the
+  job's own failure), `here` (the site's, and passing: run it here again)
+  or `elsewhere` (the site's: take it away). `Agent.OnFailure` decides;
+  the default reads the cause from the scheduler. With Flux the cause is
+  the type of the exception that ended the job: none means the program
+  exited, `exec` means something was lost under it, `alloc` that its
+  resources could not be kept. One `exec` failure advises `here`; a second
+  for the same signature, or `alloc`, advises `elsewhere`.
+- The control plane treats `here` as a "not now" that expires at once (the
+  job is offered again, the site included) and `elsewhere` as a refusal
+  (the site is struck off for this job). Both are bounded by what already
+  bounds replays: four starts per signature per site, and the limits on
+  placing a job again.
+- Test: a real Flux job ended with `flux job raise --type=exec` twice. The
+  first time it runs at the site again; the second it is taken away. A
+  job whose program exits 1 is failed and stays failed.
+- Not built: an option in `agent.yaml` to choose the rule; a cause from
+  Slurm or Kubernetes; flux-secretary's reason as the cause (it would be
+  the better source, since it has already retried the launch inside the
+  allocation); counting a site-caused failure in the site's record (today
+  the job counted as kept when it started, and stays so).
+
+**Changed the same day** (vsoch: "would we just retry locally? Do we really
+need to send back to the control plane? The agentic thinking is going to
+tend to be on clusters"): `here` no longer goes through the control plane.
+The agent keeps the job it rendered while the work is live, and after a
+failure that is the site's own it submits it again itself, as a new job in
+the same attempt, spending one of the signature's starts at this site, and
+reports a restart (`Update.Restart`, with the cause and the new job id).
+The link lets that one report take the attempt from running back to
+pending. Only when it cannot (the starts are used up) does the site advise
+`elsewhere`. Every failure report now carries a structured cause. The rule
+is: a remedy that is local is applied locally and reported; the control
+plane is asked only when the answer is another site.
+
+Open, and vsoch's to decide:
+
+- *Running again with a longer time limit after a timeout.* The duration is
+  part of what the user signed, and on a priced site it is money. Proposed:
+  the user's signature may say how far the limit may be raised
+  (for example `--extend-to 2h` at submit); within that, and within the
+  site's own policy, the agent raises it and restarts locally; without it,
+  a timeout stays `stop`, and the report carries the suggestion. Not built.
+- *The agent wrapping the job in flux-secretary, installing it if absent.*
+  Proposed as a site option (`launcher: flux-secretary`): the agent renders
+  `flux-secretary run -- <the signed command>`, so what the user signed is
+  still exactly what runs, and the secretary's reason becomes the cause.
+  Installing software at a site is the site's decision, so installing is a
+  second, explicit option, with a pinned version, default off. Not built.
+
+Clarified the same day (vsoch): there is no reason to "try" a site that is
+not there. That was never done: a site with no heartbeat is not placeable
+and is sent nothing. What the record handles is the site that is there,
+takes work, and does not get the capacity for it; "tried again" above
+means exactly the back-off vsoch describes, which eases with time until
+one job is sent to see whether capacity has come back.
+
+And on the study (vsoch): one trial by hand is fine, but "for the real
+study, the provision and then the study should be run automated with/by
+using the control plane." So the study proper waits on a backend whose
+agent provisions for a job it takes (scale the pool, start the MiniCluster,
+run through flux-secretary, report the times of each phase, tear down, and
+hand the job back if the nodes do not come), with each shape a site and
+each trial a job submitted to fluxq. **[not built; to be written against
+the real output of the hand-run trial]**
+
 ### Limits
 
 - **A slow site and a stopped one look alike for a while.** An overdue job
@@ -1021,3 +1093,6 @@ built:
 | 2026-12-08 | The packing study runs as managed Kubernetes with the Flux Operator, pools scaled from zero per trial | vsoch's suggestion; one tested path (a MiniCluster is a Flux instance) on both clouds |
 | 2026-12-09 | A site whose chance of starting a job is under a floor is held, and tried one job at a time at bounded gaps | vsoch: a failing cluster should not be sent work in the first place; the bound must not depend on how bad the alternative is |
 | 2026-12-09 | A job a site has not started for twice its usual start, or twice its own estimate, counts as a failure while unstarted | a site must not have to admit to failing to be seen to |
+| 2026-12-09 | When a job fails the site advises stop, here or elsewhere, and the control plane acts on it within its existing limits | only the site can tell a bad program from a node lost under it |
+| 2026-12-09 | The packing study proper is driven through the control plane: each shape a site, each trial a job, the agent provisioning | vsoch; a study of the control plane should not be run around it |
+| 2026-12-09 | A remedy that is local is applied at the site and reported; the control plane is asked only when the answer is another site | vsoch: the reasoning is at the cluster; a round trip to re-place a job on the same site adds nothing |

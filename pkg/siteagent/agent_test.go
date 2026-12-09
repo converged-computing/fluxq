@@ -1476,3 +1476,77 @@ func TestSiteStatesItsPrice(t *testing.T) {
 		t.Errorf("a price the site stopped stating is still shown: %v", *c[0].PricePerNodeHour)
 	}
 }
+
+// A job that started and failed: the site says what should happen next, and
+// only the site can. A program that exits badly is the job's failure and the
+// job is failed. A job Flux ends because of something under it is not: the
+// site starts it again itself and says so, and if that fails the same way
+// it advises running it somewhere else. Every step is real Flux.
+func TestSiteAdvisesWhatToDoWithAFailedJob(t *testing.T) {
+	r := newRig(t)
+	r.pull()
+
+	// The program itself fails.
+	bad := r.submit(jobJSON(1, 60, "false"))
+	r.m.Step()
+	r.pull()
+	native := r.inst.WaitCount(1)[0].ID
+	r.inst.WaitResult(native)
+	r.pull()
+	r.m.Step()
+	if j := r.want(bad, queue.Failed); j.Reschedules != 0 || j.Deferrals != 0 || !strings.Contains(j.Note, "exit 1") {
+		t.Fatalf("a program that exits 1: %q %+v", j.Note, j)
+	}
+
+	// Flux ends a running job with an exec exception, as it does when a
+	// node is lost under it.
+	id := r.submit(jobJSON(1, 600, "sleep", "300"))
+	r.m.Step()
+	r.pull()
+	first := r.inst.WaitFor("the second job", func(js []fluxtest.Job) bool { return len(js) == 2 })
+	var one string
+	for _, j := range first {
+		if j.ID != native {
+			one = j.ID
+		}
+	}
+	r.inst.WaitState(one, "RUN")
+	r.pull()
+	r.m.Step()
+	r.want(id, queue.Running)
+	r.inst.Flux("job", "raise", "--type=exec", "--severity=0", one)
+	r.inst.WaitResult(one)
+	r.pull()
+	r.m.Step()
+	// The site starts it again itself, as a new Flux job in the same
+	// attempt, and tells the control plane. Nothing is placed again.
+	all := r.inst.WaitFor("the third job", func(js []fluxtest.Job) bool { return len(js) == 3 })
+	var two string
+	for _, x := range all {
+		if x.ID != native && x.ID != one {
+			two = x.ID
+		}
+	}
+	r.m.Step()
+	j := r.job(id)
+	if j.State != queue.Pending || j.Deferrals != 0 || j.Reschedules != 0 || len(j.Declined) != 0 ||
+		!strings.Contains(j.Note, "started again at the site") || !strings.Contains(j.Note, "start 2 of 4 here") {
+		t.Fatalf("after the site lost the job once: %s %q %+v", j.State, j.Note, j)
+	}
+	r.inst.WaitState(two, "RUN")
+	r.pull()
+	r.m.Step()
+	r.want(id, queue.Running)
+	r.inst.Flux("job", "raise", "--type=exec", "--severity=0", two)
+	r.inst.WaitResult(two)
+	r.pull()
+	r.m.Step()
+	// Twice is enough: the site says to take it somewhere else, and is
+	// struck off for this job. Here there is nowhere else, so it is over,
+	// and the note says why.
+	r.m.Step()
+	j = r.job(id)
+	if j.State != queue.Failed || !strings.Contains(j.Note, "somewhere else") || len(j.Declined) != 1 || j.Declined[0] != "hazel" {
+		t.Fatalf("after the site lost the job twice: %s %q %+v", j.State, j.Note, j)
+	}
+}

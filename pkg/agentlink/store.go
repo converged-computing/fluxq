@@ -87,6 +87,11 @@ type Work struct {
 	Answered        bool
 	CancelRequested bool
 
+	// Restarts is how many times the site has itself started this attempt
+	// again, and Cause why it last failed, as the site told it.
+	Restarts int    `json:",omitempty"`
+	Cause    string `json:",omitempty"`
+
 	// For the site's record (Trust): when it accepted, the wait it had
 	// estimated for a job of this size when the offer was made, and whether
 	// this attempt has been counted for or against it.

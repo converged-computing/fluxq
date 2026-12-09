@@ -799,6 +799,10 @@ const (
 	// maxBatch how many messages it may send in one sync. Both are far above
 	// what a working agent does; they bound what a broken or hostile one can
 	// make the control plane store and write to its audit trail per request.
+	// maxRestarts is the most times a site is believed to have started one
+	// attempt again. A signature allows far fewer.
+	maxRestarts = 64
+
 	maxAllocations = 64
 	maxBatch       = 1024
 
@@ -953,6 +957,17 @@ func (l *Link) applyReliable(a *Agent, env protocol.Envelope) error {
 			if m.Exit != nil {
 				note = fmt.Sprintf("failed (exit %d)", m.Exit.Code)
 			}
+			// The site may say the failure was its own. Then this attempt
+			// is over and the job is not: it is placed again, here or
+			// somewhere else as the site advises, like work turned away.
+			switch m.Next {
+			case protocol.NextHere:
+				st, note = queue.Rejected, note+" at "+a.Cluster+", which advises running it there again"
+				w.Reason = &protocol.Reason{Code: protocol.CodeFailedHere, Detail: m.Detail, RetryAfterS: 1}
+			case protocol.NextElsewhere:
+				st, note = queue.Rejected, note+" at "+a.Cluster+", which advises running it somewhere else"
+				w.Reason = &protocol.Reason{Code: protocol.CodeFailedSite, Detail: m.Detail}
+			}
 		case protocol.WorkCancelled:
 			st, note = queue.Cancelled, "cancelled at "+a.Cluster
 		case protocol.WorkReturned:
@@ -969,8 +984,17 @@ func (l *Link) applyReliable(a *Agent, env protocol.Envelope) error {
 			note += ": " + m.Detail
 		}
 		l.audit(Record{Kind: "update", Agent: a.ID, Work: m.Work, Attempt: m.Attempt, Seq: env.Seq, Detail: m.State})
-		if rank(w.State) == 3 || rank(st) < rank(w.State) {
+		// A site that started the job again itself takes the same attempt
+		// back to pending, once for each restart it reports.
+		again := m.Restart > w.Restarts && m.Restart <= maxRestarts && st == queue.Pending && rank(w.State) != 3
+		if again {
+			w.Restarts = m.Restart
+			note = "failed at " + a.Cluster + " and " + m.Detail
+		} else if rank(w.State) == 3 || rank(st) < rank(w.State) {
 			return nil // already over, or older than what we know
+		}
+		if c := clean(m.Cause, 16); c != "" && (st == queue.Failed || st == queue.Rejected || again) {
+			w.Cause = c
 		}
 		// What the site did with the job is set against what it said (Trust).
 		// The times are ours: when we heard, not when the site says it was.

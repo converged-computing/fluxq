@@ -37,6 +37,31 @@ func TestParseFluxStatus(t *testing.T) {
 	if st, _ := parseFluxStatus("INACTIVE|TIMEOUT|142"); st.Detail != "walltime exceeded" {
 		t.Errorf("a timeout must say so: %+v", st)
 	}
+	// Why it failed, from the type of the exception Flux raised, if any.
+	for line, want := range map[string]string{
+		"INACTIVE|FAILED|1|":         CauseExit,
+		"INACTIVE|FAILED|1":          CauseExit,
+		"INACTIVE|FAILED|137|exec":   CauseNode,
+		"INACTIVE|FAILED|1|alloc":    CauseAlloc,
+		"INACTIVE|TIMEOUT|142|":      CauseTimeout,
+		"INACTIVE|FAILED|1|whatever": "",
+	} {
+		if st, err := parseFluxStatus(line); err != nil || st.State != protocol.WorkFailed || st.Cause != want {
+			t.Errorf("%q: want cause %q, got %+v %v", line, want, st, err)
+		}
+	}
+	for f, want := range map[Failure]string{
+		{Status: JobStatus{Cause: CauseExit}, Started: 1}:    protocol.NextStop,
+		{Status: JobStatus{Cause: CauseTimeout}, Started: 1}: protocol.NextStop,
+		{Status: JobStatus{}, Started: 1}:                    protocol.NextStop,
+		{Status: JobStatus{Cause: CauseNode}, Started: 1}:    protocol.NextHere,
+		{Status: JobStatus{Cause: CauseNode}, Started: 2}:    protocol.NextElsewhere,
+		{Status: JobStatus{Cause: CauseAlloc}, Started: 1}:   protocol.NextElsewhere,
+	} {
+		if next, _ := DefaultOnFailure(f); next != want {
+			t.Errorf("%+v: advised %q, want %q", f, next, want)
+		}
+	}
 	for _, line := range []string{"", "RUN", "RUN|x", "WHAT|IS|THIS", "a|b|c|d"} {
 		if st, err := parseFluxStatus(line); err == nil {
 			t.Errorf("%q: must not parse, got %+v", line, st)
