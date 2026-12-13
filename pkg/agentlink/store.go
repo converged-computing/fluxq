@@ -109,6 +109,11 @@ type Record struct {
 	Attempt int    `json:",omitempty"`
 	Seq     uint64 `json:",omitempty"`
 	Detail  string `json:",omitempty"`
+	// Cluster is the agent's cluster, filled in when the line is written.
+	Cluster string `json:",omitempty"`
+	// Cause and Exit, on an update, are why the site says the job ended.
+	Cause string         `json:",omitempty"`
+	Exit  *protocol.Exit `json:",omitempty"`
 }
 
 // Store is the durable state behind a Link. The Link serializes every change,

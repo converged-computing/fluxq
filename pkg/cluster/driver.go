@@ -61,6 +61,15 @@ type Deferrer interface {
 	Deferred(target graph.ClusterGraph, handle string) (retry time.Duration, notNow bool)
 }
 
+// Outcomer is an OPTIONAL driver capability, for an attempt that has ended:
+// why it ended, as far as the cluster can tell ("exit" for the program's own
+// doing, "timeout", "node", "alloc"; empty when it cannot), and the program's
+// exit code when there was one. A tool running a workflow needs it to tell a
+// step that failed from a step that was failed.
+type Outcomer interface {
+	Outcome(target graph.ClusterGraph, handle string) (cause string, exit *int)
+}
+
 // Discoverer is an OPTIONAL driver capability: introspect a cluster's nodes into
 // backend-neutral NodeFacts. A backend that can't introspect simply does not
 // implement it — discovery is dispatched by type-assertion, never by manager

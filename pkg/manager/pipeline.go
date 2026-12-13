@@ -165,6 +165,21 @@ func (m *Manager) status(c graph.ClusterGraph, handle string) (queue.State, stri
 	return drv.Status(c, handle)
 }
 
+// outcome asks the cluster why an ended attempt ended, when it can say.
+func (m *Manager) outcome(c graph.ClusterGraph, handle string) (string, *int) {
+	if m.statusFn != nil {
+		return "", nil // a test seam standing in for the driver leaves none to ask
+	}
+	drv, err := m.driverFor(c)
+	if err != nil {
+		return "", nil
+	}
+	if o, ok := drv.(cluster.Outcomer); ok {
+		return o.Outcome(c, handle)
+	}
+	return "", nil
+}
+
 func (m *Manager) cancelRemote(c graph.ClusterGraph, handle string) error {
 	if m.cancelFn != nil {
 		return m.cancelFn(c, handle)
@@ -337,12 +352,19 @@ func (m *Manager) handleMonitor(id string) (done bool, snooze time.Duration) {
 		return true, 0
 	}
 
+	var cause string
+	var exit *int
+	if st.Terminal() {
+		cause, exit = m.outcome(c, handle) // UNLOCKED
+	}
+
 	m.mu.Lock()
 	if j, ok := m.Queue.Get(id); ok {
 		if st != j.State || note != j.Note {
 			j.State, j.Note = st, note
 		}
 		if st.Terminal() {
+			j.Cause, j.Exit = cause, exit
 			m.freeLocked(&j)
 			m.logf("free %s (terminal %s)", id, st)
 		}

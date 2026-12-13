@@ -20,6 +20,7 @@ import (
 	"github.com/converged-computing/fluxq/pkg/agentlink"
 	"github.com/converged-computing/fluxq/pkg/api"
 	"github.com/converged-computing/fluxq/pkg/cluster"
+	"github.com/converged-computing/fluxq/pkg/events"
 	"github.com/converged-computing/fluxq/pkg/graph"
 	"github.com/converged-computing/fluxq/pkg/identity"
 	"github.com/converged-computing/fluxq/pkg/manager"
@@ -98,6 +99,7 @@ func serve(args []string, done <-chan struct{}) error {
 	var (
 		q         queue.Queue     = queue.NewMemory()
 		linkStore agentlink.Store = agentlink.NewMemory()
+		evStore   events.Store    = events.NewMemory(0)
 		durable   bool
 		makeRiver func(*manager.Manager) (manager.Dispatcher, func(context.Context) error, error)
 	)
@@ -119,6 +121,9 @@ func serve(args []string, done <-chan struct{}) error {
 		}
 		q = sq
 		if linkStore, err = agentlink.NewSQLite(ctx, db); err != nil {
+			return err
+		}
+		if evStore, err = events.NewSQLite(ctx, db); err != nil {
 			return err
 		}
 		durable = true
@@ -169,6 +174,10 @@ func serve(args []string, done <-chan struct{}) error {
 	default:
 		return fmt.Errorf("--scorer %q (want default or cost)", *scorerKind)
 	}
+	// Every change to a job, and everything said to or by a site, goes into
+	// one numbered log that clients read with a cursor (GET /v1/events).
+	evlog := events.New(evStore)
+	q = events.Recording(q, evlog)
 	m := &manager.Manager{
 		Scorer:      scorer,
 		Fleet:       graph.NewFleet(), // start EMPTY; clusters register at runtime
@@ -196,6 +205,7 @@ func serve(args []string, done <-chan struct{}) error {
 	// Hardened mode: an owner key turns on signed requests, signed jobspecs and
 	// site agents. Without it this is the open prototype server.
 	server := api.NewServer(m)
+	server.Events = evlog
 	certFile, keyFile := *tlsCert, *tlsKey
 	if *tlsAuto != "" {
 		var err error
@@ -229,6 +239,7 @@ func serve(args []string, done <-chan struct{}) error {
 		}
 		link := agentlink.New(linkStore, agentlink.Config{HeartbeatInterval: *heartbeat, StaleAfter: *offlineAfter, LostAfter: *lostAfter, TrustHalfLife: trust, TrustWindow: *trustWindow, TrustFloor: floor})
 		link.Logger = logger
+		link.OnRecord = events.FromLink(evlog, q)
 		agentlink.Wire(link, m)
 		if err := link.Restore(); err != nil {
 			return err

@@ -28,6 +28,7 @@ import (
 	"github.com/converged-computing/fluxq/pkg/agentlink"
 	"github.com/converged-computing/fluxq/pkg/api"
 	"github.com/converged-computing/fluxq/pkg/cluster"
+	"github.com/converged-computing/fluxq/pkg/events"
 	"github.com/converged-computing/fluxq/pkg/graph"
 	"github.com/converged-computing/fluxq/pkg/identity"
 	"github.com/converged-computing/fluxq/pkg/jobspec"
@@ -68,6 +69,7 @@ type rig struct {
 	mu     sync.Mutex
 	m      *manager.Manager
 	link   *agentlink.Link
+	events *events.Log
 	srv    *httptest.Server
 	server *api.Server
 	owner  ed25519.PrivateKey
@@ -101,17 +103,20 @@ func newRigWith(t *testing.T, engine matcher.Matcher) *rig {
 	r.flux, r.inst = site(t, 4)
 	r.pub, r.owner, _ = identity.GenerateKey()
 	fleet := graph.NewFleet()
-	r.m = &manager.Manager{Fleet: fleet, Queue: queue.NewMemory(), Matcher: engine,
+	r.events = events.New(events.NewMemory(0))
+	r.m = &manager.Manager{Fleet: fleet, Queue: events.Recording(queue.NewMemory(), r.events), Matcher: engine,
 		Policy: policy.FCFS{}, Trans: transform.Stub{},
 		Drivers: cluster.NewEmulatedRegistry(cluster.EmulatorConfig{}), Logger: log.New(io.Discard, "", 0)}
 	r.link = agentlink.New(agentlink.NewMemory(), agentlink.Config{HeartbeatInterval: hb})
 	r.link.Now = r.clock
+	r.link.OnRecord = events.FromLink(r.events, r.m.Queue)
 	r.m.Now = r.clock
 	agentlink.Wire(r.link, r.m)
 	r.server = api.NewServer(r.m)
 	r.server.Auth = api.NewAuth(r.pub)
 	r.server.Auth.Verifier.Now = r.clock
 	r.server.Link = r.link
+	r.server.Events = r.events
 	r.srv = httptest.NewServer(r.server.Routes())
 	t.Cleanup(r.srv.Close)
 	r.agent = r.enroll("hazel", r.dir, r.flux)
@@ -205,6 +210,25 @@ func (r *rig) job(id string) queue.Job {
 		r.t.Fatalf("job %s not found", id)
 	}
 	return j
+}
+
+// jobEvents reads the event log through the API, as a client would, and returns
+// the events of one job that are about the job itself, with their kinds.
+func (r *rig) jobEvents(id string) ([]events.Event, string) {
+	r.t.Helper()
+	code, out := r.call(r.owner, "GET", "/v1/events?kind=job.&limit=1000&job="+id, nil)
+	if code != http.StatusOK {
+		r.t.Fatalf("events: %d %s", code, out)
+	}
+	var page events.Page
+	if err := json.Unmarshal(out, &page); err != nil {
+		r.t.Fatal(err)
+	}
+	var kinds []string
+	for _, e := range page.Events {
+		kinds = append(kinds, strings.TrimPrefix(e.Kind, "job."))
+	}
+	return page.Events, strings.Join(kinds, " ")
 }
 
 func (r *rig) want(id string, st queue.State) queue.Job {
@@ -383,7 +407,7 @@ func TestCompromisedControlPlaneCannotRunItsOwnWork(t *testing.T) {
 func TestAPIRefusesEveryoneButTheOwner(t *testing.T) {
 	r := newRig(t)
 	_, stranger, _ := identity.GenerateKey()
-	for _, path := range []string{"/v1/jobs", "/v1/clusters", "/v1/agents", "/v1/audit"} {
+	for _, path := range []string{"/v1/jobs", "/v1/clusters", "/v1/agents", "/v1/audit", "/v1/events", "/v1/events?workflow=run-1&after=0"} {
 		if code, _ := r.call(nil, "GET", path, nil); code != http.StatusUnauthorized {
 			t.Errorf("%s unsigned: want 401, got %d", path, code)
 		}
@@ -1548,5 +1572,102 @@ func TestSiteAdvisesWhatToDoWithAFailedJob(t *testing.T) {
 	j = r.job(id)
 	if j.State != queue.Failed || !strings.Contains(j.Note, "somewhere else") || len(j.Declined) != 1 || j.Declined[0] != "hazel" {
 		t.Fatalf("after the site lost the job twice: %s %q %+v", j.State, j.Note, j)
+	}
+
+	// A tool running a workflow reads all of this from the event log, and
+	// has to be able to tell the two failures apart: the first is its own
+	// step's and it may run the step again; the second was the sites'.
+	evs, kinds := r.jobEvents(bad)
+	// The control plane sees a site's states only at each pull, so a job
+	// this short may never be seen pending or running.
+	if !strings.HasPrefix(kinds, "submitted matched dispatching offered") || !strings.HasSuffix(kinds, " failed") {
+		t.Errorf("events of the job whose program failed: %s", kinds)
+	}
+	if last := evs[len(evs)-1]; last.Cause != "exit" || last.Exit == nil || *last.Exit != 1 || last.Cluster != "hazel" || !last.Terminal() {
+		t.Errorf("its last event must say the program exited 1 at hazel: %+v", last)
+	}
+	if j := r.job(bad); j.Cause != "exit" || j.Exit == nil || *j.Exit != 1 {
+		t.Errorf("the job record must say so too: cause %q exit %v", j.Cause, j.Exit)
+	}
+	evs, kinds = r.jobEvents(id)
+	if kinds != "submitted matched dispatching offered running pending running requeued failed" {
+		t.Errorf("events of the job the site lost twice: %s", kinds)
+	}
+	for _, e := range evs {
+		switch {
+		case e.Kind == "job.requeued" && (e.Cluster != "hazel" || e.Attempt != 1 || e.From != "running"):
+			t.Errorf("the requeue must name the attempt that ended and where: %+v", e)
+		case e.Kind == "job.failed" && (e.Cause == "exit" || e.Exit != nil):
+			t.Errorf("a job the sites failed must not read as its program's failure: %+v", e)
+		}
+	}
+	// What the site itself said is in the same log, in order with it.
+	code, out := r.call(r.owner, "GET", "/v1/events?kind=site.update&limit=1000&job="+id, nil)
+	var page events.Page
+	if code != http.StatusOK || json.Unmarshal(out, &page) != nil {
+		t.Fatalf("site events: %d %s", code, out)
+	}
+	causes := 0
+	for _, e := range page.Events {
+		if e.Cause == "node" && e.Cluster == "hazel" {
+			causes++
+		}
+	}
+	if causes < 2 {
+		t.Errorf("the site's two reports of a job lost under it must be in the log with their cause, got %d in %+v", causes, page.Events)
+	}
+}
+
+// A reader waiting on the event log hears of a job's end as it is recorded,
+// without asking again.
+func TestEventLogWakesAWaitingReader(t *testing.T) {
+	r := newRig(t)
+	r.pull()
+	_, out := r.call(r.owner, "GET", "/v1/events?after=-1", nil)
+	var start events.Page
+	if err := json.Unmarshal(out, &start); err != nil || start.Next == 0 {
+		t.Fatalf("after=-1 must give the present cursor: %s", out)
+	}
+	type answer struct {
+		page events.Page
+		took time.Duration
+	}
+	heard := make(chan answer, 1)
+	go func() {
+		t0 := time.Now()
+		req, _ := http.NewRequest("GET", fmt.Sprintf("%s/v1/events?after=%d&kind=job.completed&wait=30", r.srv.URL, start.Next), nil)
+		identity.SignRequest(req, nil, identity.KeyID(r.pub), r.owner, r.clock())
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			heard <- answer{}
+			return
+		}
+		defer resp.Body.Close()
+		var p events.Page
+		_ = json.NewDecoder(resp.Body).Decode(&p)
+		heard <- answer{p, time.Since(t0)}
+	}()
+	id := r.submit(jobJSON(1, 60, "true"))
+	r.m.Step()
+	r.pull()
+	r.inst.WaitResult(r.inst.WaitCount(1)[0].ID)
+	select {
+	case a := <-heard:
+		t.Fatalf("the reader was answered before the job ended: %+v", a.page)
+	default:
+	}
+	r.pull()
+	r.m.Step()
+	r.want(id, queue.Completed)
+	select {
+	case a := <-heard:
+		if len(a.page.Events) != 1 || a.page.Events[0].Job != id || a.page.Events[0].Exit == nil || *a.page.Events[0].Exit != 0 {
+			t.Fatalf("want the one completion, of %s, with exit 0: %+v", id, a.page)
+		}
+		if a.page.Next < a.page.Events[0].Seq {
+			t.Errorf("the next cursor (%d) must not be behind the event given (%d)", a.page.Next, a.page.Events[0].Seq)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("a waiting reader must be answered when the event is recorded, not at its timeout")
 	}
 }

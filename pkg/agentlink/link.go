@@ -115,6 +115,10 @@ type Link struct {
 	Hooks  Hooks
 	Logger *log.Logger
 	Now    func() time.Time
+	// OnRecord, when set, is given every line of the audit trail as it is
+	// written (the control plane's event log). It is called with the link
+	// locked and must not call back into it.
+	OnRecord func(Record)
 
 	cfg Config
 
@@ -157,7 +161,15 @@ func (l *Link) now() time.Time {
 
 func (l *Link) audit(r Record) {
 	r.At = l.now().UTC()
+	if r.Cluster == "" && r.Agent != "" {
+		if a, ok := l.Store.GetAgent(r.Agent); ok {
+			r.Cluster = a.Cluster
+		}
+	}
 	_ = l.Store.Audit(r)
+	if l.OnRecord != nil {
+		l.OnRecord(r)
+	}
 	if l.Logger != nil {
 		line := "agent-link " + r.Kind
 		if r.Agent != "" {
@@ -983,7 +995,8 @@ func (l *Link) applyReliable(a *Agent, env protocol.Envelope) error {
 		if m.Detail != "" {
 			note += ": " + m.Detail
 		}
-		l.audit(Record{Kind: "update", Agent: a.ID, Work: m.Work, Attempt: m.Attempt, Seq: env.Seq, Detail: m.State})
+		l.audit(Record{Kind: "update", Agent: a.ID, Work: m.Work, Attempt: m.Attempt, Seq: env.Seq, Detail: m.State,
+			Cause: clean(m.Cause, 16), Exit: m.Exit})
 		// A site that started the job again itself takes the same attempt
 		// back to pending, once for each restart it reports.
 		again := m.Restart > w.Restarts && m.Restart <= maxRestarts && st == queue.Pending && rank(w.State) != 3

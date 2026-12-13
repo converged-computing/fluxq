@@ -73,6 +73,28 @@ func (d *Driver) Status(_ graph.ClusterGraph, h string) (queue.State, string, er
 	return w.State, w.Note, nil
 }
 
+// Outcome is why an ended attempt ended, as its site said (cluster.Outcomer).
+func (d *Driver) Outcome(_ graph.ClusterGraph, h string) (string, *int) {
+	work, attempt, err := parseHandle(h)
+	if err != nil {
+		return "", nil
+	}
+	w, err := d.Link.Status(work, attempt)
+	if err != nil {
+		return "", nil
+	}
+	cause := w.Cause
+	var exit *int
+	if w.Exit != nil {
+		code := w.Exit.Code
+		exit = &code
+		if cause == "" && w.State == queue.Failed {
+			cause = "exit" // the site gave an exit code and no other reason
+		}
+	}
+	return cause, exit
+}
+
 // Deferred says whether a rejected attempt was only "not now", and how long
 // the site should be left alone (cluster.Deferrer).
 func (d *Driver) Deferred(_ graph.ClusterGraph, h string) (time.Duration, bool) {

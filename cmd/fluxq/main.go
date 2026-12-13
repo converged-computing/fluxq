@@ -41,7 +41,9 @@ clusters (edits need --secret / $FLUXQ_SECRET):
 jobs (content is a Flux jobspec file):
   fluxq submit  --file job.json       # signed by your key; the scheduler picks the cluster (--site A,B limits it)
   fluxq satisfy --file job.json       # dry-run: ranked feasible clusters, allocates nothing
-  fluxq jobs
+  fluxq jobs [--workflow LABEL]
+  fluxq events [--after N] [--job ID] [--workflow LABEL] [--kind job.] [--follow] [--json]
+                                      # what happened, in order; --follow waits for more (no polling)
   fluxq job <id>
   fluxq log <id>
   fluxq cancel <id> | all
@@ -88,6 +90,8 @@ func main() {
 		err = runSatisfy(os.Args[2:])
 	case "jobs":
 		err = runJobs(os.Args[2:])
+	case "events":
+		err = runEvents(os.Args[2:])
 	case "job":
 		err = runJob(os.Args[2:])
 	case "log":

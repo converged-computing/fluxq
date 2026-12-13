@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"sort"
 	"strconv"
@@ -15,6 +16,7 @@ import (
 	"time"
 
 	"github.com/converged-computing/fluxq/pkg/api"
+	"github.com/converged-computing/fluxq/pkg/events"
 	"github.com/converged-computing/fluxq/pkg/graph"
 	"github.com/converged-computing/fluxq/pkg/identity"
 	"github.com/converged-computing/fluxq/pkg/queue"
@@ -498,8 +500,17 @@ func runManagers(args []string) error {
 }
 
 func runJobs(args []string) error {
-	server, _ := serverAndArg(args)
-	out, _, err := httpDo("GET", server+"/v1/jobs", nil)
+	fs := flag.NewFlagSet("jobs", flag.ContinueOnError)
+	server := serverFlag(fs)
+	workflow := fs.String("workflow", "", "only the jobs with this workflow label (attributes.user.workflow)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	path := "/v1/jobs"
+	if *workflow != "" {
+		path += "?workflow=" + url.QueryEscape(*workflow)
+	}
+	out, _, err := httpDo("GET", *server+path, nil)
 	if err != nil {
 		return err
 	}
@@ -562,4 +573,96 @@ func sortedKeys(m map[string][]string) []string {
 	}
 	sort.Strings(out)
 	return out
+}
+
+// runEvents prints the control plane's event log from a cursor. With
+// --follow it keeps a request open and prints each event as it happens.
+func runEvents(args []string) error {
+	fs := flag.NewFlagSet("events", flag.ContinueOnError)
+	server := serverFlag(fs)
+	after := fs.Int64("after", 0, "the number of the last event already seen; -1 is from now")
+	job := fs.String("job", "", "only this job's events")
+	workflow := fs.String("workflow", "", "only events of jobs with this workflow label")
+	kind := fs.String("kind", "", "only this kind, or with a trailing dot every kind under it (job. or site.)")
+	follow := fs.Bool("follow", false, "wait for more events and print them as they happen")
+	until := fs.Bool("until-done", false, "with --job and --follow: stop when the job has ended, and exit 1 unless it completed")
+	asJSON := fs.Bool("json", false, "one JSON object a line")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *until && (*job == "" || !*follow) {
+		return fmt.Errorf("--until-done needs --job and --follow")
+	}
+	if *job != "" {
+		// Following a job that does not exist would wait for ever.
+		if _, _, err := httpDo("GET", *server+"/v1/jobs/"+url.PathEscape(*job), nil); err != nil {
+			return fmt.Errorf("job %s: %w", *job, err)
+		}
+	}
+	q := url.Values{}
+	for k, v := range map[string]string{"job": *job, "workflow": *workflow, "kind": *kind} {
+		if v != "" {
+			q.Set(k, v)
+		}
+	}
+	cursor := strconv.FormatInt(*after, 10)
+	for {
+		q.Set("after", cursor)
+		if *follow && cursor != "-1" {
+			q.Set("wait", "30")
+		}
+		out, _, err := httpDo("GET", *server+"/v1/events?"+q.Encode(), nil)
+		if err != nil {
+			return err
+		}
+		var page events.Page
+		if err := json.Unmarshal(out, &page); err != nil {
+			return err
+		}
+		if page.Missed > 0 {
+			fmt.Fprintf(os.Stderr, "%d events before %d are no longer kept\n", page.Missed, page.Next+1)
+		}
+		for _, e := range page.Events {
+			if *asJSON {
+				line, _ := json.Marshal(e)
+				fmt.Println(string(line))
+			} else {
+				fmt.Println(eventLine(e))
+			}
+			if *until && e.Terminal() {
+				if e.Kind != "job.completed" {
+					return fmt.Errorf("%s %s", e.Job, e.State)
+				}
+				return nil
+			}
+		}
+		cursor = strconv.FormatUint(page.Next, 10)
+		if !*follow {
+			return nil
+		}
+	}
+}
+
+func eventLine(e events.Event) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "%-6d %s  %-18s", e.Seq, e.At.Local().Format("15:04:05"), e.Kind)
+	if e.Job != "" {
+		fmt.Fprintf(&b, " %s", e.Job)
+	}
+	if e.Attempt > 0 {
+		fmt.Fprintf(&b, "#%d", e.Attempt)
+	}
+	if e.Cluster != "" {
+		fmt.Fprintf(&b, " @%s", e.Cluster)
+	}
+	if e.Cause != "" {
+		fmt.Fprintf(&b, " cause=%s", e.Cause)
+	}
+	if e.Exit != nil {
+		fmt.Fprintf(&b, " exit=%d", *e.Exit)
+	}
+	if e.Detail != "" {
+		fmt.Fprintf(&b, "  %s", e.Detail)
+	}
+	return b.String()
 }

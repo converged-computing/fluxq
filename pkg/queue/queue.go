@@ -117,6 +117,13 @@ type Job struct {
 	// comes from the signed statement, where the user bound the job to them.
 	Sites []string `json:"sites,omitempty"`
 
+	// Cause and Exit are why the job ended, as its site told it: "exit" is
+	// the program's own doing, "timeout" its time limit, "node" and "alloc"
+	// the site's. Empty when no site said (the job never reached one, or the
+	// site's scheduler gives no cause).
+	Cause string `json:",omitempty"`
+	Exit  *int   `json:",omitempty"`
+
 	UpdatedAt time.Time
 }
 

@@ -803,6 +803,11 @@ func (m *Manager) monitorOnce() {
 		}
 		if st != j.State || note != j.Note {
 			j.State, j.Note = st, note
+			if st.Terminal() {
+				if o, ok := drv.(cluster.Outcomer); ok {
+					j.Cause, j.Exit = o.Outcome(c, j.RemoteHandle)
+				}
+			}
 			_ = m.Queue.Update(j)
 			m.logf("status %s -> %s (%s)", j.ID, st, note)
 		}

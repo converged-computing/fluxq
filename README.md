@@ -546,6 +546,37 @@ the same allowance as any other: one signature starts a job at one site at
 most four times. When that is used up the site advises elsewhere. Only the Flux backend reads a cause so
 far; Slurm and Kubernetes sites always advise stop.
 
+### Following what happens: the event log
+
+Everything that happens to a job, and everything a site is sent or says, is
+one numbered event in one log. Read it with a cursor, and let the request
+wait for the next event instead of asking again and again:
+
+```bash
+./bin/fluxq events $S                            # everything so far
+./bin/fluxq events $S --follow --after -1        # from now on, as it happens
+./bin/fluxq events $S --follow --workflow run-7  # one workflow run (attributes.user.workflow in its jobspecs)
+./bin/fluxq events $S --job job-0001 --follow --until-done   # exits 0 if it completed, 1 if not
+./bin/fluxq jobs   $S --workflow run-7
+```
+
+```
+1      04:09:35  job.submitted      job-0001
+3      04:09:36  job.matched        job-0001#1 @alpha
+4      04:09:36  job.dispatching    job-0001#1 @alpha
+5      04:09:36  job.running        job-0001#1 @alpha  dispatched
+9      04:09:37  job.completed      job-0001#1 @alpha  [emu] MiniCluster COMPLETED; exit 0
+```
+
+Over HTTP it is `GET /v1/events?after=N&wait=30` with optional `job`,
+`workflow` and `kind` (`job.` for every job event, `site.` for the sites');
+the answer carries the cursor for the next request. A job's last event says
+why it ended (`cause`, `exit`), which is how a tool running a workflow tells
+a step that failed from a step a site lost: a job that is moved to another
+site keeps its id and shows `job.requeued` on the way. A site reports its
+states only when it pulls, so a short job may never be seen `running`.
+With `--queue sqlite` the log is kept in the same file as the jobs.
+
 ### The agent's options file
 
 [docs/agent.md](docs/agent.md) is the short guide to starting an agent, with
