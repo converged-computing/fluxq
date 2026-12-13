@@ -1,4 +1,4 @@
-# One trial of the packing study (docs/experiments/packing.md): bring up one
+# One trial of the packing study (README.md): bring up one
 # node pool at one instance size, start a Flux MiniCluster on it, run a short
 # application a few times, take everything down, and write the times to a
 # JSON file.
@@ -7,7 +7,7 @@
 # use. It only ever talks to the cluster kubectl points at, and to the cloud
 # through the two commands you give it.
 #
-#   bash hack/packing-trial.sh results/aws/c7i.4xlarge/1.json
+#   bash trial.sh results/aws/c7i.4xlarge/1.json
 #
 # Settings, as environment variables:
 #
@@ -21,11 +21,21 @@
 #   NAME         the MiniCluster's name in that manifest           (required)
 #   APP          the command to time, run in the lead broker       (required)
 #                e.g. "flux run -N 4 -n 32 lmp -v x 2 -v y 2 -v z 2 -in in.reaxff.hns -nocite"
+#   APPS         instead of APP, several commands to time on the same nodes,
+#                one a line as "label|command". Each repetition runs every
+#                one in turn; the output is run-<label>-<i>.out.
+#   PROBE        a command run once in the lead broker before the
+#                application; its output is kept as probe.txt
 #   NAMESPACE    default: default
 #   REPEATS      how many times APP is run, default 3
 #   WHY          shell command that asks the cloud why nodes did not come;
 #                its output is kept in the logs when a trial gives up.
 #                e.g. "aws eks describe-nodegroup --cluster-name packing --nodegroup-name c7i-4xlarge --query nodegroup.health"
+#   LAUNCHED     shell command that prints how many instances the cloud has
+#                running for the pool. If the nodes do not come and it
+#                prints more than Kubernetes has, the outcome is
+#                launched_not_joined (instances paid for that never became
+#                nodes), not no_capacity.
 #   GIVE_UP      seconds to wait for the nodes before giving up, default 900
 #   BROKER_WAIT  seconds to wait for the brokers once the pods are Ready,
 #                default 180
@@ -37,8 +47,9 @@
 # fails must not leave instances running.
 
 set -u
-out=${1:?usage: bash hack/packing-trial.sh OUT.json}
-: "${NODES:?}" "${SELECTOR:?}" "${SCALE_UP:?}" "${SCALE_DOWN:?}" "${MINICLUSTER:?}" "${NAME:?}" "${APP:?}"
+out=${1:?usage: bash trial.sh OUT.json}
+: "${NODES:?}" "${SELECTOR:?}" "${SCALE_UP:?}" "${SCALE_DOWN:?}" "${MINICLUSTER:?}" "${NAME:?}"
+[ -n "${APPS:-}" ] || APPS="|${APP:?APP or APPS}"
 ns=${NAMESPACE:-default}
 repeats=${REPEATS:-3}
 give_up=${GIVE_UP:-900}
@@ -66,7 +77,7 @@ ready_pods() {
 
 outcome=started
 t_nodes="" t_pods="" t_flux="" t_gone=""
-runs=""
+runs="" labels=""
 
 finish() {
   kubectl delete -f "$MINICLUSTER" -n "$ns" --ignore-not-found --wait=false >/dev/null 2>&1
@@ -85,6 +96,7 @@ finish() {
     [ -n "$t_pods" ] && printf '  "pods_ready_s": %s,\n' "$(since "$t_request" "$t_pods")"
     [ -n "$t_flux" ] && printf '  "flux_ready_s": %s,\n' "$(since "$t_request" "$t_flux")"
     printf '  "run_s": [%s],\n' "${runs%,}"
+    [ -n "$labels" ] && printf '  "run_labels": [%s],\n' "${labels%,}"
     printf '  "up_s": %s,\n' "$(since "$t_request" "$t_down")"
     printf '  "billed_until_s": %s\n' "$(since "$t_request" "$t_gone")"
     printf '}\n'
@@ -117,6 +129,11 @@ while [ "$(ready_nodes)" -lt "$NODES" ]; do
     # did not come. How many nodes did arrive is in nodes.json.
     outcome=no_capacity
     kubectl get nodes -l "$SELECTOR" -o json >"$logs/nodes.json" 2>/dev/null
+    if [ -n "${LAUNCHED:-}" ]; then
+      launched=$(eval "$LAUNCHED" 2>"$logs/launched.err" | tr -dc 0-9)
+      echo "${launched:-unknown} instances launched, $(all_nodes) nodes in Kubernetes" >"$logs/launched.txt"
+      [ "${launched:-0}" -gt "$(all_nodes)" ] && outcome=launched_not_joined
+    fi
     [ -n "${WHY:-}" ] && eval "$WHY" >"$logs/why.log" 2>&1
     exit 1
   fi
@@ -139,6 +156,14 @@ while [ "$(ready_pods)" -lt "$NODES" ]; do
 done
 t_pods=$(now)
 kubectl get pods -n "$ns" -l "job-name=$NAME" -o json >"$logs/pods.json"
+# One pod a node is what every shape means; two pods sharing a node would run
+# twice the ranks on its cores.
+used=$(kubectl get pods -n "$ns" -l "job-name=$NAME" -o jsonpath='{range .items[*]}{.spec.nodeName}{"\n"}{end}' | sort -u | grep -c .)
+if [ "$used" -ne "$NODES" ]; then
+  outcome=pods_share_nodes
+  echo "$NODES pods are on $used nodes" >"$logs/pods-share-nodes.txt"
+  exit 1
+fi
 lead=$(kubectl get pods -n "$ns" -l "job-name=$NAME" --sort-by=.metadata.name -o jsonpath='{.items[0].metadata.name}')
 # A shell started by kubectl exec is not inside the Flux instance: it has to
 # be pointed at the lead broker's socket. Where the operator puts that has
@@ -164,14 +189,20 @@ inlead "flux exec -r all -l lscpu" >"$logs/lscpu-all.txt" 2>&1
 
 # 3. The application, a few times. The first run pulls nothing new (the image
 # is already on every node) but does find cold caches; all are kept.
+[ -n "${PROBE:-}" ] && inlead "$PROBE" >"$logs/probe.txt" 2>&1
+printf '%s\n' "$APPS" >"$logs/apps.txt"
 i=1
 while [ "$i" -le "$repeats" ]; do
-  a=$(now)
-  if ! inlead "$APP" >"$logs/run-$i.out" 2>&1; then
-    outcome=run_failed
-    exit 1
-  fi
-  runs="$runs$(since "$a" "$(now)"),"
+  while IFS='|' read -r label cmd <&3; do
+    [ -n "$cmd" ] || continue
+    a=$(now)
+    if ! inlead "$cmd" >"$logs/run-${label:+$label-}$i.out" 2>&1; then
+      outcome=run_failed
+      exit 1
+    fi
+    runs="$runs$(since "$a" "$(now)"),"
+    [ -n "$label" ] && labels="$labels\"$label\","
+  done 3<"$logs/apps.txt"
   i=$((i + 1))
 done
 outcome=completed

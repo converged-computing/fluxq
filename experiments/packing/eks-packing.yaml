@@ -1,8 +1,8 @@
-# The EKS cluster for the packing study (docs/experiments/packing.md).
+# The EKS cluster for the packing study (README.md).
 #
-#   eksctl create cluster -f docs/experiments/eks-packing.yaml
+#   eksctl create cluster -f eks-packing.yaml
 #   ...
-#   eksctl delete cluster -f docs/experiments/eks-packing.yaml --wait
+#   eksctl delete cluster -f eks-packing.yaml --wait
 #
 # NOT YET RUN: written from memory of eksctl's schema. Creating it starts the
 # control plane's hourly charge and one c7i.large; the five shape groups
