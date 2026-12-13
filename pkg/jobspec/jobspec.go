@@ -70,6 +70,19 @@ func (j Jobspec) Name() string {
 	return ""
 }
 
+// Workflow is the label a user gives the jobs of one run of a workflow
+// (attributes.user.workflow), so they can be followed and listed together.
+// It is part of what the user signed. It says nothing about order: the tool
+// that runs the workflow decides what is submitted when.
+func (j Jobspec) Workflow() string {
+	if j.Attributes != nil && j.Attributes.User != nil {
+		if s, ok := j.Attributes.User["workflow"].(string); ok && len(s) <= 128 {
+			return s
+		}
+	}
+	return ""
+}
+
 func (j Jobspec) Image() string {
 	if j.Attributes != nil && j.Attributes.User != nil {
 		if s, ok := j.Attributes.User["image"].(string); ok {

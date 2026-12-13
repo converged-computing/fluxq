@@ -27,6 +27,7 @@ func usage() {
 server:
   fluxq serve [--queue memory|sqlite|postgres] [--dsn DSN] [--addr :8080] [--fleet DIR]
               [--matcher sim|fluxion|foldmatch] [--feasibility matchbox|...]   # match engines
+              [--scorer default|cost] [--wait-value N]                         # choosing between sites: fit and wait, or price against waiting
               [--heartbeat 15s] [--offline-after D] [--lost-after D]           # site agents: pull interval, and how long silence is tolerated
 
 clusters (edits need --secret / $FLUXQ_SECRET):
@@ -40,7 +41,9 @@ clusters (edits need --secret / $FLUXQ_SECRET):
 jobs (content is a Flux jobspec file):
   fluxq submit  --file job.json       # signed by your key; the scheduler picks the cluster (--site A,B limits it)
   fluxq satisfy --file job.json       # dry-run: ranked feasible clusters, allocates nothing
-  fluxq jobs
+  fluxq jobs [--workflow LABEL]
+  fluxq events [--after N] [--job ID] [--workflow LABEL] [--kind job.] [--follow] [--json]
+                                      # what happened, in order; --follow waits for more (no polling)
   fluxq job <id>
   fluxq log <id>
   fluxq cancel <id> | all
@@ -57,6 +60,9 @@ identity and site agents (hardened mode: serve --owner-key):
   fluxq agent allocs --dir D                          # on the site: allocations asked for, and their state
   fluxq agent release --dir D --name A                # on the site: give one back early
   fluxq agent revoke --id A                           # from your machine: cut an agent off
+
+experiments (no server, no scheduler: the real control plane and agents against made-up sites):
+  fluxq simulate --scenario FILE [--out DIR] [--seed N] [--json]   # see examples/simulate and docs/simulate.md
 
 Client commands accept --server (default http://localhost:8080) and read
 $FLUXQ_KEY (your private key), $FLUXQ_PIN or $FLUXQ_CACERT (server TLS).
@@ -84,6 +90,8 @@ func main() {
 		err = runSatisfy(os.Args[2:])
 	case "jobs":
 		err = runJobs(os.Args[2:])
+	case "events":
+		err = runEvents(os.Args[2:])
 	case "job":
 		err = runJob(os.Args[2:])
 	case "log":
@@ -98,6 +106,8 @@ func main() {
 		err = runAgents(os.Args[2:])
 	case "agent":
 		err = runAgent(os.Args[2:])
+	case "simulate":
+		err = runSimulate(os.Args[2:])
 	case "-h", "--help", "help":
 		usage()
 		return

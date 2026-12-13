@@ -120,6 +120,11 @@ type Heartbeat struct {
 	// (`fluxq agent pause`). The agent still reports, and still obeys a
 	// cancel; the control plane stops offering to it until this clears.
 	Paused bool `json:"paused,omitempty"`
+	// PricePerNodeHour is what the site says one of its nodes costs the
+	// user for an hour, in whatever unit the user counts cost in. Absent
+	// when the site has not said. It is the site's statement, like its wait
+	// estimate, and is used only to choose between sites.
+	PricePerNodeHour *float64 `json:"price_per_node_hour,omitempty"`
 }
 
 // Slice is the user's view of the site's resources. Graph is omitted when the
@@ -241,7 +246,29 @@ const (
 	// not to take it now (its queue is too deep, say). It is the site's
 	// judgement, not a fault in the job; the work can go elsewhere.
 	CodeDeclined = "declined"
+	// CodeReturned: the site took the work and is handing it back unstarted
+	// (see WorkReturned). Like "declined" it says nothing against the job.
+	CodeReturned = "returned"
+	// CodeFailedHere and CodeFailedSite: the job started at the site and
+	// failed, and the site says the failure was its own and not the job's
+	// (see Update.Next). After the first the job may be run at the same site
+	// again; after the second it should go somewhere else.
+	CodeFailedHere = "failed_here"
+	CodeFailedSite = "failed_site"
 )
+
+// NotNow reports a reason that turns work away for the time being and not for
+// good: the site is full, its queue is too deep, what the job needed did not
+// arrive. The control plane may offer the same job to the same site again
+// later. Every other reason is about the job or the site's trust in it, and
+// asking again would get the same answer.
+func NotNow(code string) bool {
+	switch code {
+	case CodeDeclined, CodeReturned, CodeOverLimit, CodeWaitTooLong, CodeFailedHere:
+		return true
+	}
+	return false
+}
 
 // ---- update ----
 
@@ -252,6 +279,12 @@ const (
 	WorkCompleted = "completed"
 	WorkFailed    = "failed"
 	WorkCancelled = "cancelled"
+	// WorkReturned ends an attempt the site had accepted, without the job
+	// having started: it sat in the site's queue past the site's own limit,
+	// or what it needed never came (a cloud with no capacity for the
+	// instances). The site has removed it. The attempt is over; the job is
+	// not, and goes back to the control plane to be placed again.
+	WorkReturned = "returned"
 )
 
 type Update struct {
@@ -262,7 +295,42 @@ type Update struct {
 	Exit    *Exit     `json:"exit,omitempty"`
 	Detail  string    `json:"detail,omitempty"`
 	At      time.Time `json:"at"`
+	// RetryAfterS, with WorkReturned, suggests how long to leave this site
+	// alone before offering it the job again. 0 leaves it to the control plane.
+	RetryAfterS int `json:"retry_after_s,omitempty"`
+	// Next, with WorkFailed, is what the site advises: one of the Next*
+	// values. Empty is NextStop.
+	Next string `json:"next,omitempty"`
+	// Cause, with WorkFailed or a restart, is why the job failed as far as
+	// the site can tell: "exit" (its own program), "timeout", "node"
+	// (something lost under it), "alloc" (its resources could not be kept).
+	// Empty is not known.
+	Cause string `json:"cause,omitempty"`
+	// Restart counts the times the site has itself started the job again
+	// after a failure that was the site's own (see NextHere). An update that
+	// raises it may take the work back from running to pending: it is the
+	// same attempt, as a new job at the site (Native).
+	Restart int `json:"restart,omitempty"`
 }
+
+// What a site advises when a job it started has failed. The site is the only
+// one who can tell a program that exited badly from a node that died under
+// it, so it says which this was, and the control plane acts on it within the
+// limits it already keeps (how often a job may be placed again, and how
+// often one signature may start a job at one site).
+const (
+	// NextStop: the failure is the job's own. Running it again would fail
+	// again. The job is failed.
+	NextStop = "stop"
+	// NextHere: the failure was the site's, and passing. Run it here again.
+	// A site that can does this itself, without asking: it starts the job
+	// again and says so (Update.Restart). It sends this only when it wants
+	// the control plane to do the placing.
+	NextHere = "here"
+	// NextElsewhere: the failure was the site's, and the job should not come
+	// back. Run it somewhere else.
+	NextElsewhere = "elsewhere"
+)
 
 type Exit struct {
 	Code   int `json:"code"`

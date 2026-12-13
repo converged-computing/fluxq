@@ -1,0 +1,44 @@
+# The MiniCluster for one shape of the packing study: one c7i.16xlarge.
+# (README.md). NOT YET RUN.
+#
+# The image is converged-computing's LAMMPS ReaxFF build with Open MPI over
+# TCP (built 2025-05). Flux is in the image, so the operator's Flux view is
+# turned off, as in the performance study's MiniClusters. It is interactive,
+# so the brokers come up and wait, and trial.sh runs the
+# application itself and times it.
+#
+# For another shape change three things: size (the number of instances), the
+# node selector, and the cpu request (half the instance's vCPUs, which is its
+# physical cores).
+apiVersion: flux-framework.org/v1alpha2
+kind: MiniCluster
+metadata:
+  name: packing
+spec:
+  size: 1
+  interactive: true
+  logging:
+    quiet: true
+  flux:
+    container:
+      disable: true
+  pod:
+    nodeSelector:
+      packing: c7i-16xlarge
+  containers:
+    - image: ghcr.io/converged-computing/lammps-reax:ubuntu2204
+      workingDir: /opt/lammps/examples/reaxff/HNS
+      commands:
+        pre: flux python -m pip install --user flux-secretary
+      # /dev/shm backed by memory, so that its default size does not limit
+      # MPI's shared memory. Added 2026-12-10, after the runs recorded in
+      # README.md, which did not have it.
+      volumes:
+        shared-memory:
+          emptyDir: true
+          emptyDirMedium: "memory"
+      resources:
+        requests:
+          cpu: 32
+        limits:
+          cpu: 32

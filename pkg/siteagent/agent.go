@@ -28,6 +28,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/converged-computing/fluxq/pkg/graph"
 	"github.com/converged-computing/fluxq/pkg/identity"
 	"github.com/converged-computing/fluxq/pkg/protocol"
 )
@@ -122,10 +123,23 @@ type entry struct {
 	Nodes       int        `json:"nodes,omitempty"`
 	SubmittedAt *time.Time `json:"submitted_at,omitempty"`
 	PredictedS  *int       `json:"predicted_s,omitempty"`
+	// QueuedAt is when a job went into the shared queue, kept for as long as
+	// it has not started, so one that waits past the site's limit can be
+	// handed back. Returning marks one the agent has removed for that reason:
+	// when the scheduler confirms it is gone it is reported as returned, not
+	// as cancelled.
+	QueuedAt  *time.Time `json:"queued_at,omitempty"`
+	Returning bool       `json:"returning,omitempty"`
+	// Rendered is the site's own job as it was submitted, kept while the
+	// work is live so that the site can start it again itself after a
+	// failure that was the site's. Restarts counts the times it has.
+	Rendered []byte `json:"rendered,omitempty"`
+	Restarts int    `json:"restarts,omitempty"`
 }
 
 func (e entry) over() bool {
-	return e.State == protocol.WorkCompleted || e.State == protocol.WorkFailed || e.State == protocol.WorkCancelled
+	return e.State == protocol.WorkCompleted || e.State == protocol.WorkFailed ||
+		e.State == protocol.WorkCancelled || e.State == protocol.WorkReturned
 }
 
 // used is the agent's memory of one signed statement: which work it belongs
@@ -135,6 +149,10 @@ type used struct {
 	Work     string    `json:"work"`
 	Attempts []int     `json:"attempts"`
 	NotAfter time.Time `json:"not_after"`
+	// Max is how many starts the signature allows here. A start the site
+	// makes itself after a failure is spent from the same allowance, and is
+	// recorded in Attempts as a negative number.
+	Max int `json:"max,omitempty"`
 }
 
 type state struct {
@@ -163,6 +181,16 @@ type Agent struct {
 	// Decider is asked about each offer the site's policy allows; nil takes
 	// them all. It is consulted after policy, never in place of it.
 	Decider Decider
+	// ReturnAfter, when positive, is how long a job the agent accepted may
+	// sit unstarted in the shared queue before the agent removes it and hands
+	// it back to the control plane to be placed somewhere else.
+	ReturnAfter time.Duration
+	// OnFailure decides what the site advises when a job it started fails.
+	// Nil is DefaultOnFailure.
+	OnFailure OnFailure
+	// Price, when set, is what the site tells the control plane one of its
+	// nodes costs the user for an hour. Nil says nothing.
+	Price *float64
 
 	key   ed25519.PrivateKey
 	keyID string
@@ -170,7 +198,8 @@ type Agent struct {
 
 	sliceHash  string // hash of our current graph
 	sliceJSON  []byte
-	sliceKnown string // hash the control plane said it holds
+	sliceGraph *graph.JGF // the graph that hash is of, as the backend returned it
+	sliceKnown string     // hash the control plane said it holds
 
 	baseWait []protocol.ETABucket // the last FCFS estimate, before any correction
 	sentWait []protocol.ETABucket // the last estimate reported
@@ -620,13 +649,19 @@ func (a *Agent) heartbeat() (protocol.Heartbeat, error) {
 		// Keep reporting on work even when the resource query fails; the
 		// control plane keeps the last graph it had.
 		a.logf("resources: %v", err)
-	} else {
+	} else if g != a.sliceGraph || a.sliceHash == "" {
+		// (A backend that hands back the very graph it gave last time has
+		// nothing new to say, and is not encoded and hashed again.)
 		blob, err := json.Marshal(g)
 		if err != nil {
 			return hb, err
 		}
 		sum := sha256.Sum256(blob)
-		a.sliceHash, a.sliceJSON = hex.EncodeToString(sum[:]), blob
+		a.sliceHash, a.sliceJSON, a.sliceGraph = hex.EncodeToString(sum[:]), blob, g
+	}
+	if a.Price != nil {
+		price := *a.Price
+		hb.PricePerNodeHour = &price
 	}
 	hb.Slice = protocol.Slice{Format: "jgf", Hash: a.sliceHash}
 	if a.sliceHash != "" && a.sliceHash != a.sliceKnown {
@@ -800,7 +835,66 @@ func (a *Agent) poll() {
 			continue
 		}
 		a.refresh(e)
+		a.returnIfStuck(e)
 	}
+}
+
+// returnIfStuck takes a job out of the shared queue when it has waited there
+// past the site's limit, so it can be handed back. The scheduler is asked to
+// remove it and then asked what became of it: only a job it confirms gone is
+// reported as returned. One that started in the meantime is left to run.
+func (a *Agent) returnIfStuck(e *entry) {
+	if a.ReturnAfter <= 0 || e.Alloc != "" || e.State != protocol.WorkPending || e.QueuedAt == nil {
+		return
+	}
+	waited := a.now().Sub(*e.QueuedAt)
+	if waited <= a.ReturnAfter {
+		return
+	}
+	be := a.backendFor(e)
+	if be == nil {
+		return
+	}
+	if err := be.Cancel(e.Native); err != nil {
+		a.logf("return %s (%s): %v", workKey(e.Work, e.Attempt), e.Native, err)
+		return // asked again on the next pull
+	}
+	e.Returning = true
+	a.logf("RETURN %s (%s): not started after %s (limit %s)", workKey(e.Work, e.Attempt), e.Native,
+		waited.Round(time.Second), a.ReturnAfter)
+	a.refresh(e)
+}
+
+// restart starts a failed job again at this site, as a new job in the same
+// attempt, and reports that. It spends one of the starts the job's signature
+// allows here, and records the intent before it submits, as an offer does.
+func (a *Agent) restart(e *entry, be Backend, st JobStatus, why string) bool {
+	u := a.st.Statements[e.Statement]
+	if u == nil || len(e.Rendered) == 0 || u.Max <= 0 || len(u.Attempts) >= u.Max {
+		return false
+	}
+	failed := e.Native
+	u.Attempts = append(u.Attempts, -(e.Restarts + 1))
+	if err := a.save(); err != nil {
+		u.Attempts = u.Attempts[:len(u.Attempts)-1]
+		return false
+	}
+	id, err := be.Submit(e.Rendered)
+	if err != nil {
+		a.logf("restart %s: %v", workKey(e.Work, e.Attempt), err)
+		return false
+	}
+	now := a.now().UTC()
+	e.Restarts++
+	e.Native, e.State, e.QueuedAt, e.Returning = id, protocol.WorkPending, &now, false
+	detail := fmt.Sprintf("started again at the site as %s (start %d of %d here)", id, len(u.Attempts), u.Max)
+	if why != "" {
+		detail += ": " + why
+	}
+	a.logf("RESTART %s: %s failed (%s); %s", workKey(e.Work, e.Attempt), failed, st.Cause, detail)
+	a.send(protocol.TypeUpdate, protocol.Update{Work: e.Work, Attempt: e.Attempt, State: protocol.WorkPending,
+		Native: id, Detail: detail, Cause: st.Cause, Restart: e.Restarts, At: now})
+	return true
 }
 
 func (a *Agent) refresh(e *entry) {
@@ -816,11 +910,62 @@ func (a *Agent) refresh(e *entry) {
 	if st.State == e.State {
 		return
 	}
-	a.observeWait(e, st.State)
-	e.State = st.State
-	a.send(protocol.TypeUpdate, protocol.Update{Work: e.Work, Attempt: e.Attempt, State: st.State,
-		Native: e.Native, Exit: st.Exit, Detail: st.Detail, At: a.now().UTC()})
-	a.logf("work %s (%s) -> %s", workKey(e.Work, e.Attempt), e.Native, st.State)
+	up := protocol.Update{Work: e.Work, Attempt: e.Attempt, State: st.State,
+		Native: e.Native, Exit: st.Exit, Detail: st.Detail, At: a.now().UTC()}
+	switch {
+	case e.Returning && st.State == protocol.WorkCancelled:
+		// We removed it ourselves, unstarted, and the scheduler agrees.
+		up.State, up.Exit = protocol.WorkReturned, nil
+		up.Detail = fmt.Sprintf("not started within %s at this site", a.ReturnAfter)
+		up.RetryAfterS = min(max(int(a.ReturnAfter/time.Second), 60), 3600)
+	case st.State == protocol.WorkReturned:
+		// The backend gave it back itself: what the job needed never came.
+		up.Exit, up.RetryAfterS = nil, min(max(st.RetryAfterS, 0), 86400)
+	default:
+		e.Returning = false // it started, or ended some other way
+	}
+	if up.State == protocol.WorkFailed && e.Alloc == "" {
+		// The site says what should happen next: it alone can tell a
+		// program that exited badly from a node that died under it.
+		decide := a.OnFailure
+		if decide == nil {
+			decide = DefaultOnFailure
+		}
+		started := 1
+		if u := a.st.Statements[e.Statement]; u != nil {
+			started = max(len(u.Attempts), 1)
+		}
+		next, why := decide(Failure{Status: st, Started: started})
+		up.Cause = st.Cause
+		if next == protocol.NextHere {
+			// Nothing about this needs the control plane to choose: the
+			// remedy is here. Start it again and say so. If that cannot be
+			// done (the signature's starts are used up, or the job cannot
+			// be submitted) the job is to go somewhere else.
+			if a.restart(e, be, st, why) {
+				return
+			}
+			next, why = protocol.NextElsewhere, strings.TrimPrefix(why+"; it could not be started here again", "; ")
+		}
+		switch next {
+		case protocol.NextElsewhere:
+			up.Next = next
+			if why != "" {
+				up.Detail = strings.TrimPrefix(up.Detail+"; "+why, "; ")
+			}
+			a.logf("FAILED %s (%s): advising %s: %s", workKey(e.Work, e.Attempt), e.Native, next, why)
+		}
+	}
+	a.observeWait(e, up.State)
+	e.State = up.State
+	if e.State != protocol.WorkPending {
+		e.QueuedAt = nil
+	}
+	if e.over() {
+		e.Rendered = nil // nothing is left that could be started again
+	}
+	a.send(protocol.TypeUpdate, up)
+	a.logf("work %s (%s) -> %s", workKey(e.Work, e.Attempt), e.Native, up.State)
 }
 
 // observeWait notes how long one of our jobs really waited, the first time
@@ -832,7 +977,7 @@ func (a *Agent) observeWait(e *entry, next string) {
 	}
 	predicted, submitted := *e.PredictedS, *e.SubmittedAt
 	e.PredictedS, e.SubmittedAt = nil, nil
-	if next == protocol.WorkCancelled {
+	if next == protocol.WorkCancelled || next == protocol.WorkReturned {
 		return // it never started; nothing was learned
 	}
 	actual := int(a.now().Sub(submitted) / time.Second)
@@ -992,8 +1137,9 @@ func (a *Agent) offer(o protocol.Offer) {
 	// Spend the attempt and note the intent BEFORE submitting, so a crash
 	// can never leave a submitted job that we would submit again.
 	u.Attempts = append(u.Attempts, o.Attempt)
+	u.Max = stmt.MaxAttempts
 	a.st.Statements[stmt.ID] = u
-	e := &entry{Work: o.Work, Attempt: o.Attempt, Statement: stmt.ID, State: "submitting"}
+	e := &entry{Work: o.Work, Attempt: o.Attempt, Statement: stmt.ID, State: "submitting", Rendered: native}
 	if into != nil {
 		e.Alloc = into.Name
 	}
@@ -1010,6 +1156,10 @@ func (a *Agent) offer(o protocol.Offer) {
 		return
 	}
 	e.Native, e.State = id, protocol.WorkPending
+	if into == nil {
+		at := now
+		e.QueuedAt = &at
+	}
 	if into == nil && nodes > 0 {
 		if predicted, known := waitFor(a.baseWait, nodes); known {
 			at := now

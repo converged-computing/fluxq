@@ -213,3 +213,85 @@ func TestWhatAWaitIsWorth(t *testing.T) {
 		t.Errorf("an allocation we hold should come first; chose %s", got)
 	}
 }
+
+// Cost sends a job where price plus the cost of waiting is least, and the
+// one knob moves the choice from the cheapest site to the soonest.
+func TestCostWeighsPriceAgainstWaiting(t *testing.T) {
+	// 4 nodes for 2 hours.
+	js := jobspec.New("j", "", []string{"x"}, 4, 1, 2*time.Hour, nil)
+	hour, none := 3600, 0
+	dear, free := 1.5, 0.0
+	cluster := matcher.Candidate{Cluster: "cluster", Feasible: true, EstWaitS: &hour, PricePerNodeHour: &free}
+	cloud := matcher.Candidate{Cluster: "cloud", Feasible: true, EstWaitS: &none, PricePerNodeHour: &dear}
+	silent := matcher.Candidate{Cluster: "silent", Feasible: true} // says neither
+
+	// The cloud costs 1.5 x 4 x 2 = 12; an hour in the cluster's queue costs
+	// whatever an hour is worth. They are level at 12.
+	for value, want := range map[float64]string{0: "cluster", 5: "cluster", 11.9: "cluster", 12.1: "cloud", 100: "cloud"} {
+		s := score.Cost{WaitValuePerHour: value}
+		ranked, tr := score.RankWithTrace(s, js, []matcher.Candidate{cluster, cloud})
+		if ranked[0].Cluster != want {
+			t.Errorf("an hour worth %v: chose %s, want %s (%+v)", value, ranked[0].Cluster, want, tr.Ranked)
+		}
+	}
+	s := score.Cost{WaitValuePerHour: 20}
+	if got := s.Score(js, cloud); got != -12 {
+		t.Errorf("cloud scores %v, want -12", got)
+	}
+	if got := s.Score(js, cluster); got != -20 {
+		t.Errorf("cluster scores %v, want -20", got)
+	}
+	// Saying nothing is taken as no price and no wait.
+	if got := s.Score(js, silent); got != 0 {
+		t.Errorf("a site that says nothing scores %v, want 0", got)
+	}
+	if terms := s.Explain(js, cloud); terms["price"] != -12 || terms["waiting"] != 0 {
+		t.Errorf("explained: %v", terms)
+	}
+	// The price reaches the decision record, which is JSON.
+	_, tr := score.RankWithTrace(s, js, []matcher.Candidate{cluster, cloud, {Cluster: "small"}})
+	if tr.Ranked[0].PricePerNodeHour == nil || *tr.Ranked[0].PricePerNodeHour != 1.5 {
+		t.Errorf("the record of the choice: %+v", tr.Ranked[0])
+	}
+	if _, err := json.Marshal(tr); err != nil {
+		t.Errorf("the record does not encode: %v", err)
+	}
+	// A job that sets no duration is costed as an hour.
+	open := jobspec.New("j", "", []string{"x"}, 2, 1, 0, nil)
+	if got := s.Score(open, cloud); got != -3 {
+		t.Errorf("no duration: %v, want -3", got)
+	}
+}
+
+// Where the control plane has its own expectation of a site's wait, both
+// scorers go by that and not by what the site said.
+func TestScorersGoByTheExpectedWaitOverTheSaidOne(t *testing.T) {
+	js := jobspec.New("j", "", []string{"x"}, 1, 1, time.Hour, nil)
+	none, tenMin, hour := 0, 600, 3600
+	trust := 0.2
+	// "quick" says it has no wait, and has been handing work back: the
+	// control plane expects an hour. "steady" says ten minutes and is taken
+	// at its word.
+	quick := matcher.Candidate{Cluster: "quick", Feasible: true, EstWaitS: &none, ExpectedWaitS: &hour, Trust: &trust}
+	steady := matcher.Candidate{Cluster: "steady", Feasible: true, EstWaitS: &tenMin}
+	for _, s := range []score.Scorer{score.Default{}, score.Cost{WaitValuePerHour: 10}} {
+		ranked, tr := score.RankWithTrace(s, js, []matcher.Candidate{quick, steady})
+		if ranked[0].Cluster != "steady" {
+			t.Errorf("%s: chose %s on what it said, over its record", s.Name(), ranked[0].Cluster)
+		}
+		for _, r := range tr.Ranked {
+			if r.Cluster == "quick" && (r.Trust == nil || *r.Trust != 0.2 || r.ExpectedWaitS == nil || *r.ExpectedWaitS != 3600 || *r.EstWaitS != 0) {
+				t.Errorf("%s: the trace does not show what was said beside what was expected: %+v", s.Name(), r)
+			}
+		}
+	}
+	if w, known := quick.WaitS(); !known || w != 3600 {
+		t.Errorf("WaitS: %d %v", w, known)
+	}
+	if w, known := steady.WaitS(); !known || w != 600 {
+		t.Errorf("WaitS: %d %v", w, known)
+	}
+	if _, known := (matcher.Candidate{}).WaitS(); known {
+		t.Error("WaitS: known for a site that said nothing and has no record")
+	}
+}

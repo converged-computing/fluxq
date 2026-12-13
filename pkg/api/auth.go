@@ -294,6 +294,10 @@ type AgentInfo struct {
 	Placeable  bool                 `json:"placeable"`
 	Why        string               `json:"why,omitempty"`
 	ETABuckets []protocol.ETABucket `json:"eta_buckets,omitempty"`
+	// Standing is our record of the site: how often it started what it
+	// took, and how its wait estimates have turned out. Absent for a revoked
+	// agent and when no record is kept.
+	Standing *agentlink.Standing `json:"standing,omitempty"`
 	// Allocations the agent holds at its site. An active one is in the fleet
 	// as the cluster "<cluster>.<alloc>".
 	Allocations []protocol.Owned `json:"allocations,omitempty"`
@@ -312,6 +316,10 @@ func (s *Server) agents(w http.ResponseWriter, r *http.Request) {
 			info.Why = "revoked"
 		} else {
 			info.Placeable, info.Why = s.Link.Placeable(a.Cluster)
+			if st, ok := s.Link.Standing(a.Cluster, 0); ok {
+				st.ExpectedWaitS = nil // that is for a job of a given size
+				info.Standing = &st
+			}
 		}
 		out = append(out, info)
 	}

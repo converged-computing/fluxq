@@ -8,12 +8,15 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/converged-computing/fluxq/pkg/api"
+	"github.com/converged-computing/fluxq/pkg/events"
 	"github.com/converged-computing/fluxq/pkg/graph"
 	"github.com/converged-computing/fluxq/pkg/identity"
 	"github.com/converged-computing/fluxq/pkg/queue"
@@ -427,6 +430,9 @@ func runSatisfy(args []string) error {
 		Score     float64  `json:"score"`
 		Offline   string   `json:"offline"`
 		EstWaitS  *int     `json:"est_wait_s"`
+		Price     *float64 `json:"price_per_node_hour"`
+		Trust     *float64 `json:"trust"`
+		Expect    *int     `json:"expected_wait_s"`
 	}
 	if err := json.Unmarshal(out, &cands); err != nil {
 		return err
@@ -435,20 +441,34 @@ func runSatisfy(args []string) error {
 		fmt.Println("(no feasible clusters)")
 		return nil
 	}
-	// WAIT is the site's own estimate of how long the job would queue there.
-	fmt.Printf("%-16s %-7s %-8s %-6s %-8s %s\n", "CLUSTER", "SCORE", "FREE-NOW", "FREE", "WAIT", "MATCHED")
+	// WAIT is the site's own estimate of how long the job would queue there,
+	// and PRICE what it says a node costs for an hour. TRUST and EXPECT are
+	// ours: how often the site has started what it took, and the wait we
+	// expect given its record, which is what the ranking uses.
+	fmt.Printf("%-16s %-7s %-8s %-6s %-8s %-8s %-6s %-7s %s\n", "CLUSTER", "SCORE", "FREE-NOW", "FREE", "WAIT", "EXPECT", "TRUST", "PRICE", "MATCHED")
 	for _, c := range cands {
 		if c.Offline != "" {
 			// Could run there, but nothing can be sent now; what it last
 			// reported is not shown as if it were current.
-			fmt.Printf("%-16s %-7s %-8s %-6s %-8s %s\n", c.Cluster, "-", "-", "-", "-", c.Offline)
+			fmt.Printf("%-16s %-7s %-8s %-6s %-8s %-8s %-6s %-7s %s\n", c.Cluster, "-", "-", "-", "-", "-", "-", "-", c.Offline)
 			continue
 		}
 		wait := "-"
 		if c.EstWaitS != nil {
 			wait = (time.Duration(*c.EstWaitS) * time.Second).String()
 		}
-		fmt.Printf("%-16s %-7.2f %-8v %-6d %-8s %s\n", c.Cluster, c.Score, c.FreeNow, c.FreeNodes, wait, strings.Join(c.Matched, ","))
+		price := "-"
+		if c.Price != nil {
+			price = strconv.FormatFloat(*c.Price, 'f', -1, 64)
+		}
+		expect, trust := "-", "-"
+		if c.Expect != nil {
+			expect = (time.Duration(*c.Expect) * time.Second).String()
+		}
+		if c.Trust != nil {
+			trust = strconv.FormatFloat(*c.Trust, 'f', 2, 64)
+		}
+		fmt.Printf("%-16s %-7.2f %-8v %-6d %-8s %-8s %-6s %-7s %s\n", c.Cluster, c.Score, c.FreeNow, c.FreeNodes, wait, expect, trust, price, strings.Join(c.Matched, ","))
 	}
 	return nil
 }
@@ -480,8 +500,17 @@ func runManagers(args []string) error {
 }
 
 func runJobs(args []string) error {
-	server, _ := serverAndArg(args)
-	out, _, err := httpDo("GET", server+"/v1/jobs", nil)
+	fs := flag.NewFlagSet("jobs", flag.ContinueOnError)
+	server := serverFlag(fs)
+	workflow := fs.String("workflow", "", "only the jobs with this workflow label (attributes.user.workflow)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	path := "/v1/jobs"
+	if *workflow != "" {
+		path += "?workflow=" + url.QueryEscape(*workflow)
+	}
+	out, _, err := httpDo("GET", *server+path, nil)
 	if err != nil {
 		return err
 	}
@@ -544,4 +573,96 @@ func sortedKeys(m map[string][]string) []string {
 	}
 	sort.Strings(out)
 	return out
+}
+
+// runEvents prints the control plane's event log from a cursor. With
+// --follow it keeps a request open and prints each event as it happens.
+func runEvents(args []string) error {
+	fs := flag.NewFlagSet("events", flag.ContinueOnError)
+	server := serverFlag(fs)
+	after := fs.Int64("after", 0, "the number of the last event already seen; -1 is from now")
+	job := fs.String("job", "", "only this job's events")
+	workflow := fs.String("workflow", "", "only events of jobs with this workflow label")
+	kind := fs.String("kind", "", "only this kind, or with a trailing dot every kind under it (job. or site.)")
+	follow := fs.Bool("follow", false, "wait for more events and print them as they happen")
+	until := fs.Bool("until-done", false, "with --job and --follow: stop when the job has ended, and exit 1 unless it completed")
+	asJSON := fs.Bool("json", false, "one JSON object a line")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *until && (*job == "" || !*follow) {
+		return fmt.Errorf("--until-done needs --job and --follow")
+	}
+	if *job != "" {
+		// Following a job that does not exist would wait for ever.
+		if _, _, err := httpDo("GET", *server+"/v1/jobs/"+url.PathEscape(*job), nil); err != nil {
+			return fmt.Errorf("job %s: %w", *job, err)
+		}
+	}
+	q := url.Values{}
+	for k, v := range map[string]string{"job": *job, "workflow": *workflow, "kind": *kind} {
+		if v != "" {
+			q.Set(k, v)
+		}
+	}
+	cursor := strconv.FormatInt(*after, 10)
+	for {
+		q.Set("after", cursor)
+		if *follow && cursor != "-1" {
+			q.Set("wait", "30")
+		}
+		out, _, err := httpDo("GET", *server+"/v1/events?"+q.Encode(), nil)
+		if err != nil {
+			return err
+		}
+		var page events.Page
+		if err := json.Unmarshal(out, &page); err != nil {
+			return err
+		}
+		if page.Missed > 0 {
+			fmt.Fprintf(os.Stderr, "%d events before %d are no longer kept\n", page.Missed, page.Next+1)
+		}
+		for _, e := range page.Events {
+			if *asJSON {
+				line, _ := json.Marshal(e)
+				fmt.Println(string(line))
+			} else {
+				fmt.Println(eventLine(e))
+			}
+			if *until && e.Terminal() {
+				if e.Kind != "job.completed" {
+					return fmt.Errorf("%s %s", e.Job, e.State)
+				}
+				return nil
+			}
+		}
+		cursor = strconv.FormatUint(page.Next, 10)
+		if !*follow {
+			return nil
+		}
+	}
+}
+
+func eventLine(e events.Event) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "%-6d %s  %-18s", e.Seq, e.At.Local().Format("15:04:05"), e.Kind)
+	if e.Job != "" {
+		fmt.Fprintf(&b, " %s", e.Job)
+	}
+	if e.Attempt > 0 {
+		fmt.Fprintf(&b, "#%d", e.Attempt)
+	}
+	if e.Cluster != "" {
+		fmt.Fprintf(&b, " @%s", e.Cluster)
+	}
+	if e.Cause != "" {
+		fmt.Fprintf(&b, " cause=%s", e.Cause)
+	}
+	if e.Exit != nil {
+		fmt.Fprintf(&b, " exit=%d", *e.Exit)
+	}
+	if e.Detail != "" {
+		fmt.Fprintf(&b, "  %s", e.Detail)
+	}
+	return b.String()
 }

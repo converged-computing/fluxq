@@ -1,0 +1,49 @@
+# The EKS cluster for the packing study (README.md).
+#
+#   eksctl create cluster -f eks-packing.yaml
+#   ...
+#   eksctl delete cluster -f eks-packing.yaml --wait
+#
+# NOT YET RUN: written from memory of eksctl's schema. Creating it starts the
+# control plane's hourly charge and one c7i.large; the five shape groups
+# start at zero instances and cost nothing until a trial scales one up.
+#
+# eksctl makes a VPC for it. The NAT gateway it would add by default is
+# turned off: these node groups are in public subnets and do not need one,
+# and it is charged by the hour whether or not anything runs.
+apiVersion: eksctl.io/v1alpha5
+kind: ClusterConfig
+
+metadata:
+  name: packing
+  region: us-east-1
+
+# EKS needs two zones for its control plane. They are named here because
+# eksctl otherwise picks them at random, and the shape groups below are all
+# in the first one.
+availabilityZones: [us-east-1a, us-east-1d]
+
+vpc:
+  nat:
+    gateway: Disable
+
+managedNodeGroups:
+  # Where the Flux Operator itself runs.
+  - name: system
+    instanceType: c7i.large
+    minSize: 1
+    maxSize: 1
+    desiredCapacity: 1
+    labels: {packing: system}
+
+  # One group per shape: 64 vCPUs when scaled to its maximum. A MiniCluster
+  # picks its shape with a node selector on the "packing" label.
+  # Every shape is kept to one availability zone. Left alone, a group spreads
+  # over two (the first sixteen-instance trial came up 8 and 8), and then the
+  # shapes with more instances also cross zones, which the one-instance shape
+  # cannot: two things would change at once.
+  - {name: c7i-16xlarge, instanceType: c7i.16xlarge, minSize: 0, maxSize: 1,  desiredCapacity: 0, labels: {packing: c7i-16xlarge}, availabilityZones: [us-east-1a]}
+  - {name: c7i-8xlarge,  instanceType: c7i.8xlarge,  minSize: 0, maxSize: 2,  desiredCapacity: 0, labels: {packing: c7i-8xlarge}, availabilityZones: [us-east-1a]}
+  - {name: c7i-4xlarge,  instanceType: c7i.4xlarge,  minSize: 0, maxSize: 4,  desiredCapacity: 0, labels: {packing: c7i-4xlarge}, availabilityZones: [us-east-1a]}
+  - {name: c7i-2xlarge,  instanceType: c7i.2xlarge,  minSize: 0, maxSize: 8,  desiredCapacity: 0, labels: {packing: c7i-2xlarge}, availabilityZones: [us-east-1a]}
+  - {name: c7i-xlarge,   instanceType: c7i.xlarge,   minSize: 0, maxSize: 16, desiredCapacity: 0, labels: {packing: c7i-xlarge}, availabilityZones: [us-east-1a]}

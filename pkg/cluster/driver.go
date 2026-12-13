@@ -13,6 +13,8 @@
 package cluster
 
 import (
+	"time"
+
 	"fmt"
 
 	"github.com/converged-computing/fluxq/pkg/graph"
@@ -48,6 +50,24 @@ type Driver interface {
 // implements it the manager skips transform and validation and calls this.
 type JobSubmitter interface {
 	SubmitJob(target graph.ClusterGraph, j queue.Job) (handle string, state queue.State, err error)
+}
+
+// Deferrer is an OPTIONAL driver capability, for an attempt whose Status is
+// Rejected: say whether the cluster only said "not now" (it is full, its
+// queue is too deep, it could not get what the job needed), and how long to
+// leave it before asking again. The manager then keeps the cluster as
+// somewhere the job may still go, instead of striking it off for good.
+type Deferrer interface {
+	Deferred(target graph.ClusterGraph, handle string) (retry time.Duration, notNow bool)
+}
+
+// Outcomer is an OPTIONAL driver capability, for an attempt that has ended:
+// why it ended, as far as the cluster can tell ("exit" for the program's own
+// doing, "timeout", "node", "alloc"; empty when it cannot), and the program's
+// exit code when there was one. A tool running a workflow needs it to tell a
+// step that failed from a step that was failed.
+type Outcomer interface {
+	Outcome(target graph.ClusterGraph, handle string) (cause string, exit *int)
 }
 
 // Discoverer is an OPTIONAL driver capability: introspect a cluster's nodes into

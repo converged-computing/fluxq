@@ -97,6 +97,12 @@ func (m *SimMatcher) RemoveSubsystem(clusterID, name string) error {
 // subtree (cores nest under a socket).
 func nodeCapacity(g *graph.JGF, nodeID string) (cores, gpus, mem int) {
 	byID, children := g.IndexExported()
+	return nodeCapacityIn(byID, children, nodeID)
+}
+
+// nodeCapacityIn is nodeCapacity over an index already built, for a caller
+// that asks about every node of one graph.
+func nodeCapacityIn(byID map[string]*graph.Vertex, children map[string][]string, nodeID string) (cores, gpus, mem int) {
 	var walk func(id string)
 	walk = func(id string) {
 		for _, cid := range children[id] {
@@ -203,11 +209,12 @@ func (m *SimMatcher) fittingNodes(cg graph.ClusterGraph, js jobspec.Jobspec, onl
 	}
 	needCores, needGPU, needMem := js.CoresPerNode(), js.GPUsPerNode(), js.MemGBPerNode()
 	var fit []string
+	byID, children := g.IndexExported() // once, not once per node
 	for _, n := range g.VerticesOfTypeExported("node") {
 		if onlyFree && m.allocated[cg.ID][n.ID] {
 			continue
 		}
-		c, gp, mem := nodeCapacity(g, n.ID)
+		c, gp, mem := nodeCapacityIn(byID, children, n.ID)
 		if c >= needCores && gp >= needGPU && mem >= needMem {
 			fit = append(fit, n.ID)
 		}

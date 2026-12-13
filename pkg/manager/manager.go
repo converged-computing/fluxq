@@ -51,6 +51,14 @@ type Manager struct {
 	// Wait (optional) is how long the cluster itself says this job would
 	// wait in its queue, in seconds, when it has said.
 	Wait func(cluster string, js jobspec.Jobspec) (seconds int, known bool)
+	// Price (optional) is what the cluster itself says one of its nodes
+	// costs for an hour, when it has said.
+	Price func(cluster string) (perNodeHour float64, known bool)
+	// Trust (optional) is the control plane's own record of the cluster: the
+	// chance a job it takes starts there, and the wait this job should
+	// expect given how the cluster's word has held up (nil when there is
+	// nothing to go on).
+	Trust func(cluster string, js jobspec.Jobspec) (trust float64, expectedWaitS *int, known bool)
 	// CanRun, when set, is asked whether this particular job may be put on a
 	// cluster that is otherwise placeable. An allocation that ends before the
 	// job would is the case it exists for.
@@ -58,6 +66,9 @@ type Manager struct {
 
 	Tick   time.Duration
 	Logger *log.Logger
+	// Now (optional) is the clock; nil is the wall clock. A simulation moves
+	// it by hand.
+	Now func() time.Time
 
 	// Optional: when a job is impossible on the fleet, ask the Reconciler for a
 	// work-preserving reconfiguration. By default the suggestion is attached to
@@ -133,6 +144,13 @@ func (m *Manager) SubmitSigned(signed *identity.SignedJobspec, statementID strin
 	return id, err
 }
 
+func (m *Manager) now() time.Time {
+	if m.Now != nil {
+		return m.Now()
+	}
+	return time.Now()
+}
+
 func (m *Manager) submit(js jobspec.Jobspec, with func(*queue.Job)) (string, error) {
 	m.mu.Lock()
 	m.seq++
@@ -146,7 +164,7 @@ func (m *Manager) submit(js jobspec.Jobspec, with func(*queue.Job)) (string, err
 	}
 	id := jobID(m.seq)
 	m.mu.Unlock()
-	j := queue.Job{ID: id, Spec: js, State: queue.Submitted, SubmittedAt: time.Now()}
+	j := queue.Job{ID: id, Spec: js, State: queue.Submitted, SubmittedAt: m.now()}
 	if with != nil {
 		with(&j)
 	}
@@ -363,18 +381,39 @@ func (m *Manager) scheduleOnce() {
 		// scoring, but are never dispatch targets — emulating a real submit is
 		// meaningless. Place only on clusters that can actually dispatch.
 		ranked := m.dispatchable(scored, j.Spec)
-		// A cluster that already turned this job down is not asked again.
-		// When that leaves nobody, the job has been refused everywhere it
-		// could run, which is a different answer from "waiting".
-		if len(ranked) > 0 && len(j.Declined) > 0 {
+		// A cluster that turned this job down is not asked again, and one
+		// that said "not now" is not asked until the time it gave has passed.
+		// When that leaves nobody: if any of them only said "not now" the job
+		// waits for the first of those; otherwise it has been refused
+		// everywhere it could run, which is a different answer from "waiting".
+		if len(ranked) > 0 && (len(j.Declined) > 0 || len(j.NotBefore) > 0) {
+			now := m.now()
 			open := ranked[:0:0]
+			var next time.Time
+			nextAt := ""
 			for _, c := range ranked {
-				if !contains(j.Declined, c.Cluster) {
-					open = append(open, c)
+				if contains(j.Declined, c.Cluster) {
+					continue
 				}
+				if at, held := j.NotBefore[c.Cluster]; held && now.Before(at) {
+					if nextAt == "" || at.Before(next) {
+						next, nextAt = at, c.Cluster
+					}
+					continue
+				}
+				open = append(open, c)
+			}
+			if len(open) == 0 && nextAt != "" {
+				m.setNote(j, fmt.Sprintf("%severy cluster that could run it has said not now; %s is asked again at %s; last: %s",
+					notNowNote, nextAt, next.UTC().Format(time.RFC3339), lastWhy(j.Note)))
+				// Even under strict first come, first served, this job does
+				// not hold up the ones behind it. It has had its turn; what
+				// it waits for is a site's say-so, and a site saying "not
+				// now" to one job must not be able to stop every other.
+				continue
 			}
 			if len(open) == 0 {
-				m.failByID(j.ID, "declined by every cluster that could run it; last: "+strings.TrimPrefix(j.Note, reschedulingNote))
+				m.failByID(j.ID, "declined by every cluster that could run it; last: "+lastWhy(j.Note))
 				continue
 			}
 			ranked = open
@@ -503,6 +542,16 @@ func (m *Manager) evaluate(js jobspec.Jobspec) []matcher.Candidate {
 		if m.Wait != nil && cands[i].Feasible {
 			if s, known := m.Wait(cands[i].Cluster, js); known {
 				cands[i].EstWaitS = &s
+			}
+		}
+		if m.Trust != nil && cands[i].Feasible {
+			if t, expect, known := m.Trust(cands[i].Cluster, js); known {
+				cands[i].Trust, cands[i].ExpectedWaitS = &t, expect
+			}
+		}
+		if m.Price != nil && cands[i].Feasible {
+			if p, known := m.Price(cands[i].Cluster); known {
+				cands[i].PricePerNodeHour = &p
 			}
 		}
 	}
@@ -744,11 +793,21 @@ func (m *Manager) monitorOnce() {
 			continue
 		}
 		if st == queue.Rejected || st == queue.Lost {
-			m.reschedule(j.ID, note) // this attempt is over; plan another
+			// This attempt is over; plan another.
+			if retry, notNow := m.deferred(c, j.RemoteHandle, st); notNow {
+				m.rescheduleLater(j.ID, note, retry)
+			} else {
+				m.reschedule(j.ID, note)
+			}
 			continue
 		}
 		if st != j.State || note != j.Note {
 			j.State, j.Note = st, note
+			if st.Terminal() {
+				if o, ok := drv.(cluster.Outcomer); ok {
+					j.Cause, j.Exit = o.Outcome(c, j.RemoteHandle)
+				}
+			}
 			_ = m.Queue.Update(j)
 			m.logf("status %s -> %s (%s)", j.ID, st, note)
 		}

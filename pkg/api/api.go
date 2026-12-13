@@ -7,6 +7,7 @@
 package api
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/hex"
@@ -15,11 +16,14 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"text/tabwriter"
+	"time"
 
 	"github.com/converged-computing/fluxq/pkg/agentlink"
+	"github.com/converged-computing/fluxq/pkg/events"
 	"github.com/converged-computing/fluxq/pkg/graph"
 	"github.com/converged-computing/fluxq/pkg/identity"
 	"github.com/converged-computing/fluxq/pkg/jobspec"
@@ -55,6 +59,8 @@ type Server struct {
 	// call, and which TLS key they must find there.
 	PublicURL string
 	TLSPin    string
+	// Events is the control plane's event log, served at /v1/events when set.
+	Events *events.Log
 }
 
 // NewServer wires the default auth: allow-all jobs, secret-gated cluster edits.
@@ -102,6 +108,9 @@ func (s *Server) Routes() *http.ServeMux {
 	handle("GET /v1/jobs/{id}/log", o(s.log))
 	handle("POST /v1/jobs/{id}/cancel", o(s.cancelJob))
 	handle("POST /v1/jobs/cancel", o(s.cancelAll))
+	if s.Events != nil {
+		handle("GET /v1/events", o(s.events))
+	}
 	// site agents: only with hardened auth
 	if s.Auth != nil && s.Link != nil {
 		handle("POST /v1/agents/enroll", o(s.enroll))
@@ -417,7 +426,71 @@ func (s *Server) job(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, j)
 }
 
-func (s *Server) jobs(w http.ResponseWriter, r *http.Request) { writeJSON(w, s.M.Queue.All()) }
+// jobs lists every job, or with ?workflow=LABEL the jobs of one workflow run.
+func (s *Server) jobs(w http.ResponseWriter, r *http.Request) {
+	all := s.M.Queue.All()
+	if wf := r.URL.Query().Get("workflow"); wf != "" {
+		kept := []queue.Job{}
+		for _, j := range all {
+			if j.Spec.Workflow() == wf {
+				kept = append(kept, j)
+			}
+		}
+		all = kept
+	}
+	writeJSON(w, all)
+}
+
+// maxEventWait is the longest one request for events is held open.
+const maxEventWait = 60 * time.Second
+
+// events serves the event log to a reader that keeps a cursor:
+//
+//	GET /v1/events?after=N[&job=ID][&workflow=LABEL][&kind=job.][&limit=100][&wait=30]
+//
+// It answers with the events after N that the filter takes and the cursor
+// for the next request. With wait (seconds, at most 60) and nothing to give,
+// it holds the request until an event arrives, so a reader hears at once
+// and asks seldom. after=-1 is "from now": only the cursor comes back.
+func (s *Server) events(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	f := events.Filter{Job: q.Get("job"), Workflow: q.Get("workflow"), Kind: q.Get("kind")}
+	limit, _ := strconv.Atoi(q.Get("limit"))
+	if limit <= 0 || limit > 1000 {
+		limit = 100
+	}
+	if q.Get("after") == "-1" {
+		writeJSON(w, events.Page{Events: []events.Event{}, Next: s.Events.Head()})
+		return
+	}
+	var after uint64
+	if v := q.Get("after"); v != "" {
+		n, err := strconv.ParseUint(v, 10, 64)
+		if err != nil {
+			http.Error(w, "after: want the number of the last event seen, or -1 for now", http.StatusBadRequest)
+			return
+		}
+		after = n
+	}
+	wait := time.Duration(0)
+	if n, err := strconv.Atoi(q.Get("wait")); err == nil && n > 0 {
+		wait = min(time.Duration(n)*time.Second, maxEventWait)
+	}
+	var page events.Page
+	var err error
+	if wait > 0 {
+		ctx, cancel := context.WithTimeout(r.Context(), wait)
+		defer cancel()
+		page, err = s.Events.Wait(ctx, after, f, limit)
+	} else {
+		page, err = s.Events.Read(after, f, limit)
+	}
+	if err != nil {
+		http.Error(w, "the event log could not be read", http.StatusInternalServerError)
+		return
+	}
+	writeJSON(w, page)
+}
 
 func (s *Server) log(w http.ResponseWriter, r *http.Request) {
 	out, err := s.M.Logs(r.PathValue("id"))

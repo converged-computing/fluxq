@@ -17,6 +17,7 @@ package manager
 // bounded by Job.Reschedules.
 
 import (
+	"fmt"
 	"strings"
 	"time"
 
@@ -56,7 +57,24 @@ func (r attemptResult) stateOr(def queue.State) queue.State {
 // reschedulingNote prefixes the note of a job handed back to scheduling.
 const reschedulingNote = "rescheduling: "
 
+// notNowNote starts the note of a job that is waiting for a cluster that
+// handed it back for the time being.
+const notNowNote = "waiting: "
+
+// lastWhy is the reason inside a job's note for its last hand-back, whether
+// the note is still the hand-back itself or the waiting note written over it.
+func lastWhy(note string) string {
+	if i := strings.LastIndex(note, "; last: "); i >= 0 && strings.HasPrefix(note, notNowNote) {
+		return note[i+len("; last: "):]
+	}
+	return strings.TrimPrefix(note, reschedulingNote)
+}
+
 const (
+	// maxDeferrals bounds how many times a job can be handed back with "not
+	// now". It is far above what a working fleet does to one job, and stops
+	// a pair of sites passing one between them for ever.
+	maxDeferrals    = 64
 	maxReschedules  = 3
 	monitorInterval = 2 * time.Second
 )
@@ -145,6 +163,21 @@ func (m *Manager) status(c graph.ClusterGraph, handle string) (queue.State, stri
 		return "", "", err
 	}
 	return drv.Status(c, handle)
+}
+
+// outcome asks the cluster why an ended attempt ended, when it can say.
+func (m *Manager) outcome(c graph.ClusterGraph, handle string) (string, *int) {
+	if m.statusFn != nil {
+		return "", nil // a test seam standing in for the driver leaves none to ask
+	}
+	drv, err := m.driverFor(c)
+	if err != nil {
+		return "", nil
+	}
+	if o, ok := drv.(cluster.Outcomer); ok {
+		return o.Outcome(c, handle)
+	}
+	return "", nil
 }
 
 func (m *Manager) cancelRemote(c graph.ClusterGraph, handle string) error {
@@ -311,8 +344,18 @@ func (m *Manager) handleMonitor(id string) (done bool, snooze time.Duration) {
 	if st == queue.Rejected || st == queue.Lost {
 		// The attempt is over without the job being over. Back to scheduling;
 		// the next dispatch starts its own monitor.
-		m.reschedule(id, note)
+		if retry, notNow := m.deferred(c, handle, st); notNow {
+			m.rescheduleLater(id, note, retry)
+		} else {
+			m.reschedule(id, note)
+		}
 		return true, 0
+	}
+
+	var cause string
+	var exit *int
+	if st.Terminal() {
+		cause, exit = m.outcome(c, handle) // UNLOCKED
 	}
 
 	m.mu.Lock()
@@ -321,6 +364,7 @@ func (m *Manager) handleMonitor(id string) (done bool, snooze time.Duration) {
 			j.State, j.Note = st, note
 		}
 		if st.Terminal() {
+			j.Cause, j.Exit = cause, exit
 			m.freeLocked(&j)
 			m.logf("free %s (terminal %s)", id, st)
 		}
@@ -334,7 +378,33 @@ func (m *Manager) handleMonitor(id string) (done bool, snooze time.Duration) {
 // (unlocked), free the allocation, and return the job to provisional for a
 // fresh selection — possibly a better cluster given the fleet moved on. Bounded
 // by Job.Reschedules so it cannot bounce forever.
-func (m *Manager) reschedule(id, why string) {
+func (m *Manager) reschedule(id, why string) { m.handBack(id, why, 0, false) }
+
+// rescheduleLater is reschedule for an attempt that ended with the cluster
+// saying "not now": it is not struck off, only left alone for retry, and the
+// hand-back does not count against the job.
+func (m *Manager) rescheduleLater(id, why string, retry time.Duration) {
+	m.handBack(id, why, retry, true)
+}
+
+// deferred asks the cluster's driver whether a rejected attempt was only
+// "not now" (cluster.Deferrer).
+func (m *Manager) deferred(c graph.ClusterGraph, handle string, st queue.State) (time.Duration, bool) {
+	// A test seam standing in for the driver leaves no driver to ask.
+	if st != queue.Rejected || m.statusFn != nil {
+		return 0, false
+	}
+	drv, err := m.driverFor(c)
+	if err != nil {
+		return 0, false
+	}
+	if d, ok := drv.(cluster.Deferrer); ok {
+		return d.Deferred(c, handle)
+	}
+	return 0, false
+}
+
+func (m *Manager) handBack(id, why string, retry time.Duration, notNow bool) {
 	m.mu.Lock()
 	j, ok := m.Queue.Get(id)
 	if !ok {
@@ -357,6 +427,28 @@ func (m *Manager) reschedule(id, why string) {
 	}
 	m.freeLocked(&j)
 	j.RemoteHandle = ""
+	if notNow {
+		if j.Deferrals+1 > maxDeferrals {
+			j.State = queue.Failed
+			j.Note = fmt.Sprintf("handed back %d times by clusters that could not start it; last: %s", j.Deferrals, why)
+			_ = m.Queue.Update(j)
+			m.logf("fail %s: deferral limit reached", id)
+			return
+		}
+		j.Deferrals++
+		if j.ClusterID != "" {
+			if j.NotBefore == nil {
+				j.NotBefore = map[string]time.Time{}
+			}
+			j.NotBefore[j.ClusterID] = m.now().Add(retry).UTC()
+		}
+		j.ClusterID = ""
+		j.State = queue.Submitted
+		j.Note = reschedulingNote + why
+		_ = m.Queue.Update(j)
+		m.logf("reschedule %s (not now, ask again in %s): %s", id, retry, why)
+		return
+	}
 	if j.Reschedules+1 > maxReschedules {
 		j.State = queue.Failed
 		j.Note = "reschedule limit reached: " + why

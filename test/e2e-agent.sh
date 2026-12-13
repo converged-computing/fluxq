@@ -6,7 +6,7 @@
 # Run it inside a Flux instance:
 #
 #   make build
-#   flux start --test-size=4 bash hack/e2e-agent.sh
+#   flux start --test-size=4 bash test/e2e-agent.sh
 #
 # It is the README's site-agent walkthrough, checked: key, serve, enroll,
 # agent init and run, signed submit, the job completing in Flux, and then the

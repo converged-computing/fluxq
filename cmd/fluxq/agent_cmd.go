@@ -152,7 +152,7 @@ func runAgents(args []string) error {
 		return err
 	}
 	tw := tabwriter.NewWriter(os.Stdout, 0, 2, 2, ' ', 0)
-	fmt.Fprintln(tw, "AGENT\tCLUSTER\tMANAGER\tKIND\tKEY\tLAST SEEN\tSTATUS")
+	fmt.Fprintln(tw, "AGENT\tCLUSTER\tMANAGER\tKIND\tKEY\tLAST SEEN\tTRUST\tSTATUS")
 	for _, a := range infos {
 		kind := "shared"
 		if a.Owned {
@@ -162,8 +162,14 @@ func runAgents(args []string) error {
 		if !a.Placeable {
 			status = a.Why
 		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s ago\t%s\n", a.ID, a.Cluster, a.Manager, kind, a.Key,
-			time.Since(a.LastSeen).Round(time.Second), status)
+		// TRUST is the chance a job sent to the site now starts there, with
+		// the counts behind it and what its wait estimates are multiplied by.
+		trust := "-"
+		if s := a.Standing; s != nil {
+			trust = fmt.Sprintf("%.2f (started %d of its last %d; waits x%.2f)", s.Trust, s.Kept, s.Kept+s.Broken, s.WaitFactor)
+		}
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s ago\t%s\t%s\n", a.ID, a.Cluster, a.Manager, kind, a.Key,
+			time.Since(a.LastSeen).Round(time.Second), trust, status)
 		// An allocation the agent holds is listed under it, as the cluster
 		// it is in the fleet.
 		for _, al := range a.Allocations {
@@ -176,7 +182,7 @@ func runAgents(args []string) error {
 			} else {
 				status = "waiting for the site to start it"
 			}
-			fmt.Fprintf(tw, "  └ %s\t%s\t%s\t%s\t\t\t%s\n", al.Native, protocol.AllocCluster(a.Cluster, al.Alloc), a.Manager, "owned", status)
+			fmt.Fprintf(tw, "  └ %s\t%s\t%s\t%s\t\t\t\t%s\n", al.Native, protocol.AllocCluster(a.Cluster, al.Alloc), a.Manager, "owned", status)
 		}
 	}
 	return tw.Flush()
@@ -223,9 +229,11 @@ func runAgent(args []string) error {
 		config := fs.String("config", "", "options file (default: agent.yaml in the agent directory, which `agent init` writes with every option explained)")
 		waitEst := fs.String("wait", "", "how the site estimates a new job's wait: fcfs | windowed (overrides the options file)")
 		declineOver := fs.Duration("decline-over-wait", 0, "turn away work that would wait in the shared queue longer than this; 0 takes all that policy allows (overrides the options file)")
+		returnAfter := fs.Duration("return-after", 0, "hand back work that has not started after this long in the shared queue, to be placed elsewhere; 0 leaves it queued (overrides the options file)")
+		price := fs.Float64("price", -1, "what one node here costs you for an hour, told to the control plane; -1 says nothing (overrides the options file)")
 		_ = fs.Parse(args[1:])
 		if *dir == "" {
-			return fmt.Errorf("usage: fluxq agent run --dir D [--once] [--config FILE] [--long-poll] [--wait fcfs|windowed] [--decline-over-wait 30m]")
+			return fmt.Errorf("usage: fluxq agent run --dir D [--once] [--config FILE] [--long-poll] [--wait fcfs|windowed] [--decline-over-wait 30m] [--return-after 2h] [--price 1.50]")
 		}
 		path := *config
 		if path == "" {
@@ -247,6 +255,11 @@ func runAgent(args []string) error {
 			case "decline-over-wait":
 				text := declineOver.String()
 				opt.DeclineOverWait = &text
+			case "return-after":
+				text := returnAfter.String()
+				opt.ReturnAfter = &text
+			case "price":
+				opt.PricePerNodeHour = price
 			}
 		})
 		resolved, err := opt.Resolve()
@@ -277,6 +290,9 @@ func runAgent(args []string) error {
 		decline := "takes all that policy allows"
 		if resolved.DeclineOverWait > 0 {
 			decline = "declines work that would wait over " + resolved.DeclineOverWait.String()
+		}
+		if resolved.ReturnAfter > 0 {
+			decline += "; hands back work not started after " + resolved.ReturnAfter.String()
 		}
 		logger.Printf("scheduler %s; wait estimate %s; %s (options: %s)", backend.Name(), resolved.Wait, decline, path)
 		if *once {
@@ -423,6 +439,8 @@ func runAgent(args []string) error {
 		fmt.Printf("long_poll:          %v\n", r.LongPoll || cfg.LongPoll)
 		fmt.Printf("wait:               %s\n", r.Wait)
 		fmt.Printf("decline_over_wait:  %s\n", r.DeclineOverWait)
+		fmt.Printf("return_after:       %s\n", r.ReturnAfter)
+		fmt.Printf("price_per_node_hour: %v\n", r.PricePerNodeHour)
 		if cfg.Manager == "kubernetes" {
 			k := r.Kubernetes
 			fmt.Printf("kubernetes:         namespace=%q context=%q kubeconfig=%q image=%q\n", k.Namespace, k.Context, k.Kubeconfig, k.Image)

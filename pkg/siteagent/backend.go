@@ -71,11 +71,69 @@ type JobStatus struct {
 	State  string // protocol.Work*
 	Exit   *protocol.Exit
 	Detail string
+	// RetryAfterS goes with protocol.WorkReturned: how long the backend
+	// suggests leaving the site before the job is offered to it again.
+	RetryAfterS int
+	// Cause goes with protocol.WorkFailed: why, as far as the scheduler
+	// knows. One of the Cause* values; empty is not known.
+	Cause string
 }
+
+// Why a job failed, as a scheduler can tell.
+const (
+	// CauseExit: the job's own program ended badly.
+	CauseExit = "exit"
+	// CauseTimeout: it ran out of the time it asked for.
+	CauseTimeout = "timeout"
+	// CauseNode: the scheduler ended it because of something under it: a
+	// node or a broker lost, the execution system failing.
+	CauseNode = "node"
+	// CauseAlloc: the scheduler could not give it, or keep for it, the
+	// resources it was granted.
+	CauseAlloc = "alloc"
+)
+
+// Failure is a job that started and failed, as the site saw it.
+type Failure struct {
+	Status JobStatus
+	// Started counts the times this signature has started a job at this
+	// site, this one included.
+	Started int
+}
+
+// OnFailure decides what a site advises when a job fails: a protocol.Next*
+// value and a few words of why.
+type OnFailure func(Failure) (next, why string)
+
+// DefaultOnFailure is the advice of a site that has been told nothing else.
+// A program that exited badly or ran out of time is the job's own failure
+// and running it again would only repeat it. A job the scheduler ended
+// because a node was lost under it is worth one more go at the same site;
+// if that has already been tried, or the site could not hold the job's
+// resources at all, it should go somewhere else.
+func DefaultOnFailure(f Failure) (string, string) {
+	switch f.Status.Cause {
+	case CauseNode:
+		if f.Started <= 1 {
+			return protocol.NextHere, "the site lost a node under the job"
+		}
+		return protocol.NextElsewhere, "the site lost a node under the job again"
+	case CauseAlloc:
+		return protocol.NextElsewhere, "the site could not keep the job's resources"
+	}
+	return protocol.NextStop, ""
+}
+
+// A backend whose resources are made on demand (a cloud) may answer Status
+// with protocol.WorkReturned: the job was taken, what it needed could not be
+// had, and the backend has cleaned up after it. The agent passes that on and
+// the control plane places the job again. The schedulers here never say it;
+// for them the agent's own limit (Agent.ReturnAfter) does the same job.
 
 // Over reports a state no further report will follow.
 func (s JobStatus) Over() bool {
-	return s.State == protocol.WorkCompleted || s.State == protocol.WorkFailed || s.State == protocol.WorkCancelled
+	return s.State == protocol.WorkCompleted || s.State == protocol.WorkFailed ||
+		s.State == protocol.WorkCancelled || s.State == protocol.WorkReturned
 }
 
 // Flux drives a Flux instance through the flux command line. It never builds a
@@ -151,17 +209,21 @@ func (f Flux) Submit(native []byte) (string, error) {
 }
 
 func (f Flux) Status(id string) (JobStatus, error) {
-	out, err := f.run(nil, "jobs", "--no-header", "--format={state}|{result}|{returncode}", id)
+	out, err := f.run(nil, "jobs", "--no-header", "--format={state}|{result}|{returncode}|{exception.type}", id)
 	if err != nil {
 		return JobStatus{}, err
 	}
 	return parseFluxStatus(strings.TrimSpace(string(out)))
 }
 
-// parseFluxStatus maps one "{state}|{result}|{returncode}" line.
+// parseFluxStatus maps one "{state}|{result}|{returncode}|{exception.type}"
+// line. The last field may be absent.
 func parseFluxStatus(line string) (JobStatus, error) {
 	parts := strings.Split(line, "|")
-	if len(parts) != 3 {
+	if len(parts) == 3 {
+		parts = append(parts, "")
+	}
+	if len(parts) != 4 {
 		return JobStatus{}, fmt.Errorf("unexpected flux jobs output %q", line)
 	}
 	switch parts[0] {
@@ -178,9 +240,19 @@ func parseFluxStatus(line string) (JobStatus, error) {
 		case "CANCELED":
 			return JobStatus{State: protocol.WorkCancelled}, nil
 		case "TIMEOUT":
-			return JobStatus{State: protocol.WorkFailed, Exit: exit, Detail: "walltime exceeded"}, nil
+			return JobStatus{State: protocol.WorkFailed, Exit: exit, Detail: "walltime exceeded", Cause: CauseTimeout}, nil
 		}
-		return JobStatus{State: protocol.WorkFailed, Exit: exit}, nil
+		// A job Flux itself ended carries an exception, and its type says
+		// what went wrong under the job. With none, the program exited.
+		switch parts[3] {
+		case "exec":
+			return JobStatus{State: protocol.WorkFailed, Exit: exit, Detail: "ended by the scheduler (exec exception)", Cause: CauseNode}, nil
+		case "alloc":
+			return JobStatus{State: protocol.WorkFailed, Exit: exit, Detail: "ended by the scheduler (alloc exception)", Cause: CauseAlloc}, nil
+		case "", "-", "None", "timeout", "cancel":
+			return JobStatus{State: protocol.WorkFailed, Exit: exit, Cause: CauseExit}, nil
+		}
+		return JobStatus{State: protocol.WorkFailed, Exit: exit, Detail: "ended by the scheduler (" + protocol.Clean(parts[3], 32) + " exception)"}, nil
 	}
 	return JobStatus{}, fmt.Errorf("unknown flux job state %q", parts[0])
 }

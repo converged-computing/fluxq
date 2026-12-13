@@ -9,6 +9,7 @@ package score
 
 import (
 	"fmt"
+	"math"
 	"math/rand"
 	"sort"
 
@@ -54,9 +55,10 @@ func (Default) Score(js jobspec.Jobspec, c matcher.Candidate) float64 {
 }
 
 // wait takes points off a cluster for how long the job would sit in its queue
-// before starting, by the cluster's own estimate. Two sites that are
-// otherwise equal are then no longer a coin toss: the job goes where it
-// starts sooner.
+// before starting. That is the cluster's own estimate, or, where the control
+// plane keeps a record of the cluster, its estimate corrected by that record
+// (matcher.Candidate.WaitS). Two sites that are otherwise equal are then no
+// longer a coin toss: the job goes where it starts sooner.
 //
 // The penalty grows with the wait and levels off: nothing for no wait, half
 // of waitWeight at waitHalfS, never more than waitWeight. So a long queue
@@ -69,10 +71,11 @@ const (
 )
 
 func wait(c matcher.Candidate) float64 {
-	if c.EstWaitS == nil || *c.EstWaitS <= 0 {
+	s, known := c.WaitS()
+	if !known || s <= 0 {
 		return 0
 	}
-	w := float64(*c.EstWaitS)
+	w := float64(s)
 	return -waitWeight * w / (w + waitHalfS)
 }
 
@@ -87,6 +90,63 @@ func ownedFree(c matcher.Candidate) float64 {
 	return 0
 }
 
+// Cost sends a job where it costs its owner least, counting the owner's time
+// as money. For each site that could run the job it adds up two things:
+//
+//   - what the site charges: its price per node-hour, times the job's nodes,
+//     times the hours the job asks for;
+//   - what the waiting costs: the wait expected at the site, in hours, times
+//     WaitValuePerHour. The wait is the site's own estimate, corrected by
+//     the control plane's record of the site where it keeps one.
+//
+// and the site with the smallest sum wins. WaitValuePerHour is the one knob:
+// what an hour of this work arriving sooner is worth, in the unit the sites
+// price in. At 0 the cheapest site wins however long its queue; as it grows,
+// paying to start sooner wins for more and more jobs; with no prices at all
+// it is simply "start soonest".
+//
+// A site that states no price is taken to cost nothing, and one that gives no
+// wait estimate to have no wait: an owner comparing a cluster they already
+// have time on with a cloud they pay for needs only the cloud to say its
+// price. A job with no duration is costed as one hour.
+type Cost struct {
+	WaitValuePerHour float64
+}
+
+func (Cost) Name() string       { return "cost" }
+func (Cost) NeedsFullSet() bool { return true }
+
+func (s Cost) terms(js jobspec.Jobspec, c matcher.Candidate) (price, waiting float64) {
+	hours := js.Duration().Hours()
+	if hours <= 0 {
+		hours = 1
+	}
+	if c.PricePerNodeHour != nil {
+		price = *c.PricePerNodeHour * float64(max(js.Nodes(), 1)) * hours
+	}
+	if w, known := c.WaitS(); known && w > 0 {
+		waiting = float64(w) / 3600 * s.WaitValuePerHour
+	}
+	return price, waiting
+}
+
+func (s Cost) Score(js jobspec.Jobspec, c matcher.Candidate) float64 {
+	if !c.Feasible {
+		return -math.MaxFloat64
+	}
+	price, waiting := s.terms(js, c)
+	return -(price + waiting)
+}
+
+// Explain gives the two sums the score is made of.
+func (s Cost) Explain(js jobspec.Jobspec, c matcher.Candidate) map[string]float64 {
+	if !c.Feasible {
+		return map[string]float64{"infeasible": -1}
+	}
+	price, waiting := s.terms(js, c)
+	return map[string]float64{"price": -price, "waiting": -waiting}
+}
+
 // FirstFeasible commits to the first feasible cluster (queue/registration
 // order), skipping cross-cluster comparison — the match-first policy.
 type FirstFeasible struct{}
@@ -94,6 +154,11 @@ type FirstFeasible struct{}
 func (FirstFeasible) Name() string                                     { return "first-feasible" }
 func (FirstFeasible) NeedsFullSet() bool                               { return false }
 func (FirstFeasible) Score(jobspec.Jobspec, matcher.Candidate) float64 { return 0 }
+
+// Seeds gives the seed for each ranking's tie-break shuffle. It is random by
+// default. A simulation replaces it with a seeded source so that a whole run
+// can be repeated exactly; nothing else should.
+var Seeds = rand.Int63
 
 // Rank scores and orders the feasible candidates, breaking ties randomly. It
 // shuffles first, then stable-sorts by score descending, so equal scores come
@@ -137,7 +202,10 @@ func RankWithTrace(s Scorer, js jobspec.Jobspec, cands []matcher.Candidate) (
 
 	// The seed is recorded so a tie-break can be replayed. Without it, two runs
 	// that scored identically and landed differently look like a decision.
-	tr.ShuffleSeed = rand.Int63()
+	// The candidates are put in a fixed order first: a seed replays a shuffle
+	// only from the same starting order, and an engine may answer in any.
+	sort.SliceStable(feasible, func(i, j int) bool { return feasible[i].Cluster < feasible[j].Cluster })
+	tr.ShuffleSeed = Seeds()
 	shuffler := rand.New(rand.NewSource(tr.ShuffleSeed))
 	shuffler.Shuffle(len(feasible), func(i, j int) {
 		feasible[i], feasible[j] = feasible[j], feasible[i]
@@ -157,7 +225,8 @@ func RankWithTrace(s Scorer, js jobspec.Jobspec, cands []matcher.Candidate) (
 
 	for _, c := range feasible {
 		e := Ranking{Cluster: c.Cluster, Score: c.Score, Matched: c.Matched,
-			FreeNow: c.FreeNow, FreeNodes: c.FreeNodes, Offline: c.Offline, EstWaitS: c.EstWaitS}
+			FreeNow: c.FreeNow, FreeNodes: c.FreeNodes, Offline: c.Offline, EstWaitS: c.EstWaitS,
+			PricePerNodeHour: c.PricePerNodeHour, Trust: c.Trust, ExpectedWaitS: c.ExpectedWaitS}
 		if d, ok := s.(Explainer); ok {
 			e.Terms = d.Explain(js, c)
 		}
@@ -210,6 +279,13 @@ type Ranking struct {
 	// EstWaitS is the cluster's own estimate of the job's wait in its
 	// queue, in seconds; nil when it gave none.
 	EstWaitS *int `json:"est_wait_s,omitempty"`
+	// PricePerNodeHour is what the cluster says a node costs for an hour;
+	// nil when it gave none.
+	PricePerNodeHour *float64 `json:"price_per_node_hour,omitempty"`
+	// Trust and ExpectedWaitS are the control plane's own (see
+	// matcher.Candidate); ExpectedWaitS is what the wait was scored on.
+	Trust         *float64 `json:"trust,omitempty"`
+	ExpectedWaitS *int     `json:"expected_wait_s,omitempty"`
 }
 
 // Rejection is one cluster that could not run the job, and what it lacked.

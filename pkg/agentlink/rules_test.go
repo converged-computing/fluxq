@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -750,5 +751,338 @@ func TestWaitIsReadFromWhatTheSiteReported(t *testing.T) {
 	}
 	if _, known := l.Wait("hazel", 1); known {
 		t.Error("an estimate the site no longer reports must not linger")
+	}
+}
+
+// "Not now" is told apart from "no". Work a site hands back unstarted, or
+// turns away because it is full, leaves the site somewhere the job may still
+// go, after the time the site asked for; a refusal on policy or trust does
+// not.
+func TestNotNowIsNotARefusal(t *testing.T) {
+	c := &clock{time.Now()}
+	l := New(NewMemory(), Config{})
+	l.Now = c.now
+	hooked(l)
+	hazel := join(t, l, "hazel")
+	report(t, l, c, hazel, "hazel", 2)
+	d := &Driver{Link: l}
+	seq := uint64(0)
+	say := func(typ protocol.Type, body any) {
+		t.Helper()
+		seq++
+		if _, err := l.Sync(hazel, protocol.Batch{Messages: []protocol.Envelope{msg(t, typ, hazel, seq, body)}}, 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	offer := func(work string) {
+		t.Helper()
+		if _, err := l.Offer("hazel", work, 1, signedJob(t)); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Taken, queued, and handed back unstarted.
+	offer("w1")
+	say(protocol.TypeAccept, protocol.Accept{Work: "w1", Attempt: 1, Native: "f1"})
+	if _, notNow := d.Deferred(graph.ClusterGraph{}, "w1#1"); notNow {
+		t.Fatal("work that is still queued at the site is not deferred")
+	}
+	say(protocol.TypeUpdate, protocol.Update{Work: "w1", Attempt: 1, State: protocol.WorkReturned, Detail: "no capacity for 4 instances", RetryAfterS: 900})
+	st, note, err := d.Status(graph.ClusterGraph{}, "w1#1")
+	if err != nil || st != queue.Rejected || !strings.Contains(note, "handed the job back unstarted") || !strings.Contains(note, "no capacity for 4 instances") {
+		t.Fatalf("returned work: %s %q %v", st, note, err)
+	}
+	if retry, notNow := d.Deferred(graph.ClusterGraph{}, "w1#1"); !notNow || retry != 15*time.Minute {
+		t.Errorf("returned work: deferred=%v retry=%s, want the site's 15m", notNow, retry)
+	}
+	// The site already removed it: there is nothing to cancel there, and a
+	// late word from the site cannot bring the attempt back.
+	if err := l.Cancel("w1", 1, "superseded"); err != nil {
+		t.Fatal(err)
+	}
+	if out, _ := l.Sync(hazel, protocol.Batch{Ack: 1}, 0); len(out.Messages) != 0 {
+		t.Errorf("a cancel was sent for work the site handed back: %+v", out.Messages)
+	}
+	say(protocol.TypeUpdate, protocol.Update{Work: "w1", Attempt: 1, State: protocol.WorkRunning})
+	if w, _ := l.Status("w1", 1); w.State != queue.Rejected {
+		t.Errorf("a returned attempt came back to life: %s", w.State)
+	}
+
+	for work, tc := range map[string]struct {
+		reason protocol.Reason
+		notNow bool
+		retry  time.Duration
+	}{
+		"w2": {protocol.Reason{Code: protocol.CodeDeclined, RetryAfterS: 120}, true, 2 * time.Minute},
+		"w3": {protocol.Reason{Code: protocol.CodeDeclined}, true, 5 * time.Minute},                              // no time given
+		"w4": {protocol.Reason{Code: protocol.CodeOverLimit, RetryAfterS: 30 * 24 * 3600}, true, 24 * time.Hour}, // bounded
+		"w5": {protocol.Reason{Code: protocol.CodePolicy, RetryAfterS: 60}, false, 0},
+		"w6": {protocol.Reason{Code: protocol.CodeUntrusted}, false, 0},
+		"w7": {protocol.Reason{Code: protocol.CodePaused}, false, 0}, // handled by the manager as its own case
+	} {
+		offer(work)
+		say(protocol.TypeReject, protocol.Reject{Work: work, Attempt: 1, Reason: tc.reason})
+		retry, notNow := d.Deferred(graph.ClusterGraph{}, work+"#1")
+		if notNow != tc.notNow || retry != tc.retry {
+			t.Errorf("%s (%s): deferred=%v retry=%s, want %v %s", work, tc.reason.Code, notNow, retry, tc.notNow, tc.retry)
+		}
+	}
+	// An offer that expired unanswered is not the site saying anything.
+	offer("w8")
+	c.t = c.t.Add(time.Hour)
+	if w, _ := l.Status("w8", 1); w.State != queue.Rejected {
+		t.Fatalf("an unanswered offer: %s", w.State)
+	}
+	if _, notNow := d.Deferred(graph.ClusterGraph{}, "w8#1"); notNow {
+		t.Error("an offer that expired unanswered was treated as \"not now\"")
+	}
+}
+
+// A site's price is its own statement, read back as it was said, and bounded
+// like everything else an agent reports.
+func TestPriceIsReadFromWhatTheSiteReported(t *testing.T) {
+	c := &clock{time.Now()}
+	l := New(NewMemory(), Config{})
+	l.Now = c.now
+	hooked(l)
+	hazel := join(t, l, "hazel")
+	report(t, l, c, hazel, "hazel", 2)
+	if _, known := l.Price("hazel"); known {
+		t.Error("a site that has said nothing has a price")
+	}
+	if _, known := l.Price("nowhere"); known {
+		t.Error("a cluster with no agent has a price")
+	}
+	say := func(p *float64) {
+		t.Helper()
+		if _, err := l.Sync(hazel, beat(t, c, hazel, protocol.Heartbeat{PricePerNodeHour: p}), 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	price := func(v float64) *float64 { return &v }
+	say(price(1.5))
+	if p, known := l.Price("hazel"); !known || p != 1.5 {
+		t.Errorf("price %v %v, want 1.5", p, known)
+	}
+	say(price(0)) // free is a price
+	if p, known := l.Price("hazel"); !known || p != 0 {
+		t.Errorf("price %v %v, want 0 and known", p, known)
+	}
+	for _, bad := range []float64{-1, 1e12} {
+		say(price(1))
+		say(price(bad))
+		if _, known := l.Price("hazel"); known {
+			t.Errorf("a price of %v was believed", bad)
+		}
+	}
+	say(price(2))
+	say(nil) // it stopped saying
+	if _, known := l.Price("hazel"); known {
+		t.Error("a price the site no longer states was kept")
+	}
+}
+
+// The control plane's record of a site is made of what it saw the site do,
+// by its own clock, and nothing the site says about itself can raise it.
+func TestTrustIsWhatTheSiteDidNotWhatItSaid(t *testing.T) {
+	c := &clock{time.Now()}
+	l := New(NewMemory(), Config{})
+	l.Now = c.now
+	hooked(l)
+	hazel := join(t, l, "hazel")
+	report(t, l, c, hazel, "hazel", 4)
+	seq := uint64(0)
+	say := func(typ protocol.Type, body any) {
+		t.Helper()
+		seq++
+		if _, err := l.Sync(hazel, protocol.Batch{Messages: []protocol.Envelope{msg(t, typ, hazel, seq, body)}}, 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	offer := func(work string) {
+		t.Helper()
+		if _, err := l.OfferSized("hazel", work, 1, signedJob(t), 2); err != nil {
+			t.Fatal(err)
+		}
+	}
+	standing := func() Standing {
+		t.Helper()
+		s, ok := l.Standing("hazel", 2)
+		if !ok {
+			t.Fatal("no standing for a site with an agent")
+		}
+		return s
+	}
+
+	// A new site is believed, and with no estimate from it and nothing
+	// against it there is no wait to expect.
+	if s := standing(); s.Trust != 1 || s.WaitFactor != 1 || s.ExpectedWaitS != nil || s.Kept+s.Broken != 0 {
+		t.Fatalf("a new site: %+v", s)
+	}
+
+	// The site says a two-node job waits ten minutes. Four jobs in a row
+	// start one minute after it takes them.
+	if _, err := l.Sync(hazel, beat(t, c, hazel, protocol.Heartbeat{ETABuckets: []protocol.ETABucket{{Nodes: 2, EstWaitS: 600}}}), 0); err != nil {
+		t.Fatal(err)
+	}
+	if s := standing(); s.ExpectedWaitS == nil || *s.ExpectedWaitS != 600 {
+		t.Fatalf("before anything is seen the site's estimate stands: %+v", s)
+	}
+	for _, work := range []string{"a1", "a2", "a3", "a4"} {
+		offer(work)
+		say(protocol.TypeAccept, protocol.Accept{Work: work, Attempt: 1, Native: "f"})
+		c.t = c.t.Add(time.Minute)
+		say(protocol.TypeUpdate, protocol.Update{Work: work, Attempt: 1, State: protocol.WorkRunning})
+		// Said again, it is not counted again.
+		say(protocol.TypeUpdate, protocol.Update{Work: work, Attempt: 1, State: protocol.WorkRunning})
+		say(protocol.TypeUpdate, protocol.Update{Work: work, Attempt: 1, State: protocol.WorkCompleted})
+	}
+	s := standing()
+	if s.Trust != 1 || s.Kept != 4 || s.Broken != 0 {
+		t.Fatalf("four jobs started: %+v", s)
+	}
+	// (60+600)/(600+600): the estimate is cut to what was seen, and not to
+	// the tenth that the bare ratio would give.
+	if s.WaitFactor < 0.5 || s.WaitFactor > 0.6 || *s.ExpectedWaitS < 300 || *s.ExpectedWaitS > 360 {
+		t.Errorf("after four jobs that waited a minute against ten said: factor %.2f, expected wait %ds", s.WaitFactor, *s.ExpectedWaitS)
+	}
+	if w, known := l.Wait("hazel", 2); !known || w != 600 {
+		t.Errorf("what the site said is still reported as it said it: %d %v", w, known)
+	}
+
+	// A job that ran and failed is the job's business. A job the site
+	// declined lost no time. Neither is held against the site.
+	offer("b1")
+	say(protocol.TypeAccept, protocol.Accept{Work: "b1", Attempt: 1, Native: "f"})
+	say(protocol.TypeUpdate, protocol.Update{Work: "b1", Attempt: 1, State: protocol.WorkFailed, Exit: &protocol.Exit{Code: 1}})
+	offer("b2")
+	say(protocol.TypeReject, protocol.Reject{Work: "b2", Attempt: 1, Reason: protocol.Reason{Code: protocol.CodeDeclined}})
+	if s := standing(); s.Trust != 1 || s.Kept != 5 || s.Broken != 0 {
+		t.Fatalf("a failed job and a declined one: %+v", s)
+	}
+
+	// One job handed back, at a site that has started everything else, is
+	// probably luck. A second in a row probably is not.
+	back := func(work string) {
+		t.Helper()
+		offer(work)
+		say(protocol.TypeAccept, protocol.Accept{Work: work, Attempt: 1, Native: "f"})
+		c.t = c.t.Add(10 * time.Minute)
+		say(protocol.TypeUpdate, protocol.Update{Work: work, Attempt: 1, State: protocol.WorkReturned})
+	}
+	back("c1")
+	one := standing()
+	if one.Trust < 0.7 || one.Trust >= 1 || one.Broken != 1 || one.FailedInARow != 1 || one.PenaltyS <= 0 || one.PenaltyS > 300 {
+		t.Errorf("one job handed back: %+v", one)
+	}
+	back("c2")
+	two := standing()
+	if two.Trust > 0.4 || two.FailedInARow != 2 || two.PenaltyS < 600 {
+		t.Errorf("two handed back in a row: %+v", two)
+	}
+	// A site that is failing is not sent work at all.
+	if ok, why := l.Placeable("hazel"); ok || !strings.Contains(why, "held") || !two.Held || two.NextTryAt == nil {
+		t.Errorf("after two in a row the site should be held: placeable=%v %q %+v", ok, why, two)
+	}
+	if *two.ExpectedWaitS < two.PenaltyS+300 {
+		t.Errorf("the expected wait is the corrected estimate and the penalty: %+v", two)
+	}
+	// The site saying it has no wait at all does not help it.
+	if _, err := l.Sync(hazel, beat(t, c, hazel, protocol.Heartbeat{ETABuckets: []protocol.ETABucket{{Nodes: 2, EstWaitS: 0}}}), 0); err != nil {
+		t.Fatal(err)
+	}
+	if s := standing(); s.Trust > 0.4 || *s.ExpectedWaitS < 600 {
+		t.Errorf("after the site said it has no wait: %+v", s)
+	}
+
+	// Left alone, the site is believed a little more as time goes by ...
+	c.t = c.t.Add(time.Hour)
+	later := standing()
+	if later.Trust <= two.Trust+0.2 || later.Trust >= 1 {
+		t.Errorf("an hour later: %.2f, from %.2f", later.Trust, two.Trust)
+	}
+	// ... and by now one job may be risked on it, which starts the clock
+	// again: while that one is finding out, the next is not sent after it.
+	if _, err := l.Sync(hazel, beat(t, c, hazel, protocol.Heartbeat{}), 0); err != nil {
+		t.Fatal(err)
+	}
+	if ok, why := l.Placeable("hazel"); !ok || later.Held {
+		t.Errorf("an hour later one job should be allowed: %q", why)
+	}
+	offer("d1")
+	if s := standing(); s.Trust > two.Trust+0.05 || !s.Held {
+		t.Errorf("with a job sent to find out: %+v, want held again at about %.2f", s, two.Trust)
+	}
+	// It starts. The outage is over, and what happened during it says
+	// nothing about the site when it is there.
+	say(protocol.TypeAccept, protocol.Accept{Work: "d1", Attempt: 1, Native: "f"})
+	say(protocol.TypeUpdate, protocol.Update{Work: "d1", Attempt: 1, State: protocol.WorkRunning})
+	if s := standing(); s.Trust != 1 || s.Broken != 0 || s.FailedInARow != 0 || s.PenaltyS != 0 {
+		t.Errorf("after the site started a job again: %+v", s)
+	}
+
+	// An offer the site never answers is a broken promise too.
+	offer("e1")
+	c.t = c.t.Add(l.Config().OfferTTL + time.Second)
+	if _, err := l.Sync(hazel, beat(t, c, hazel, protocol.Heartbeat{}), 0); err != nil {
+		t.Fatal(err)
+	}
+	if w, _ := l.Status("e1", 1); w.State != queue.Rejected {
+		t.Fatalf("an unanswered offer: %s", w.State)
+	}
+	if s := standing(); s.Broken != 1 || s.Trust >= 1 {
+		t.Errorf("after an unanswered offer: %+v", s)
+	}
+	// Asked twice, it is counted once.
+	if _, err := l.Status("e1", 1); err != nil {
+		t.Fatal(err)
+	}
+	if s := standing(); s.Broken != 1 {
+		t.Errorf("an unanswered offer was counted again: %+v", s)
+	}
+
+	// The window holds the last twelve jobs and no more.
+	for i := 0; i < 20; i++ {
+		work := fmt.Sprintf("f%d", i)
+		offer(work)
+		say(protocol.TypeAccept, protocol.Accept{Work: work, Attempt: 1, Native: "f"})
+		say(protocol.TypeUpdate, protocol.Update{Work: work, Attempt: 1, State: protocol.WorkRunning})
+	}
+	if s := standing(); s.Kept != DefaultTrustWindow || s.Broken != 0 || s.Trust != 1 {
+		t.Errorf("after twenty more jobs: %+v", s)
+	}
+
+	// A site does not have to say it is failing. Its jobs have been starting
+	// at once; two that it took five minutes ago and has not started count
+	// as two failures running, and it is held before it hands anything back.
+	offer("g1")
+	say(protocol.TypeAccept, protocol.Accept{Work: "g1", Attempt: 1, Native: "f"})
+	offer("g2")
+	say(protocol.TypeAccept, protocol.Accept{Work: "g2", Attempt: 1, Native: "f"})
+	if s := standing(); s.FailedInARow != 0 || s.Held {
+		t.Errorf("two jobs just taken: %+v", s)
+	}
+	c.t = c.t.Add(5 * time.Minute)
+	if _, err := l.Sync(hazel, beat(t, c, hazel, protocol.Heartbeat{}), 0); err != nil {
+		t.Fatal(err)
+	}
+	if s := standing(); s.FailedInARow != 2 || !s.Held || s.Broken != 0 {
+		t.Errorf("two jobs five minutes overdue: %+v", s)
+	}
+	// They start after all: the site was slow, not gone.
+	say(protocol.TypeUpdate, protocol.Update{Work: "g1", Attempt: 1, State: protocol.WorkRunning})
+	say(protocol.TypeUpdate, protocol.Update{Work: "g2", Attempt: 1, State: protocol.WorkRunning})
+	if s := standing(); s.FailedInARow != 0 || s.Held || s.Trust != 1 {
+		t.Errorf("after the overdue jobs started: %+v", s)
+	}
+
+	// With no record kept there is no standing, and nothing is stored.
+	off := New(NewMemory(), Config{TrustHalfLife: -1})
+	off.Now = c.now
+	hooked(off)
+	birch := join(t, off, "birch")
+	report(t, off, c, birch, "birch", 4)
+	if _, ok := off.Standing("birch", 1); ok {
+		t.Error("a standing was given with the record turned off")
 	}
 }

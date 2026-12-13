@@ -46,9 +46,14 @@ type Agent struct {
 	AsOf       time.Time // newest heartbeat, by the agent's clock
 	Limits     protocol.Limits
 	ETABuckets []protocol.ETABucket `json:",omitempty"`
+	// Price is what the agent last said a node costs for an hour; nil when
+	// it has not said.
+	Price *float64 `json:",omitempty"`
 	// Paused is what the agent last said: the site has asked it to take no
 	// new work for now.
 	Paused bool `json:",omitempty"`
+	// Trust is what we have seen the site do with the work it took.
+	Trust Trust
 }
 
 func (a Agent) HasScope(s string) bool {
@@ -81,6 +86,18 @@ type Work struct {
 	// needs a cancel; one the agent rejected does not.
 	Answered        bool
 	CancelRequested bool
+
+	// Restarts is how many times the site has itself started this attempt
+	// again, and Cause why it last failed, as the site told it.
+	Restarts int    `json:",omitempty"`
+	Cause    string `json:",omitempty"`
+
+	// For the site's record (Trust): when it accepted, the wait it had
+	// estimated for a job of this size when the offer was made, and whether
+	// this attempt has been counted for or against it.
+	AcceptedAt time.Time `json:",omitempty"`
+	EstWaitS   *int      `json:",omitempty"`
+	Judged     bool      `json:",omitempty"`
 }
 
 // Record is one line of the audit trail: every offer, answer and refusal.
@@ -92,6 +109,11 @@ type Record struct {
 	Attempt int    `json:",omitempty"`
 	Seq     uint64 `json:",omitempty"`
 	Detail  string `json:",omitempty"`
+	// Cluster is the agent's cluster, filled in when the line is written.
+	Cluster string `json:",omitempty"`
+	// Cause and Exit, on an update, are why the site says the job ended.
+	Cause string         `json:",omitempty"`
+	Exit  *protocol.Exit `json:",omitempty"`
 }
 
 // Store is the durable state behind a Link. The Link serializes every change,

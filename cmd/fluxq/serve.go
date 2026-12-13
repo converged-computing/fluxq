@@ -3,8 +3,10 @@ package main
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"flag"
 	"fmt"
+	"github.com/converged-computing/fluxq/pkg/score"
 	"log"
 	"net"
 	"net/http"
@@ -18,6 +20,7 @@ import (
 	"github.com/converged-computing/fluxq/pkg/agentlink"
 	"github.com/converged-computing/fluxq/pkg/api"
 	"github.com/converged-computing/fluxq/pkg/cluster"
+	"github.com/converged-computing/fluxq/pkg/events"
 	"github.com/converged-computing/fluxq/pkg/graph"
 	"github.com/converged-computing/fluxq/pkg/identity"
 	"github.com/converged-computing/fluxq/pkg/manager"
@@ -57,6 +60,11 @@ func serve(args []string, done <-chan struct{}) error {
 	lostAfter := fs.Duration("lost-after", 0, "a site agent silent this long has lost its jobs: they are planned again, and cancelled at the site if it returns (default 8 heartbeats)")
 	matcherKind := fs.String("matcher", "", "engine that allocates on clusters we own: "+engineHelp+" (default: fluxion when compiled in, else sim)")
 	feasibilityKind := fs.String("feasibility", "", "engine that decides where a job could run, when it should differ from --matcher: matchbox[:quotient|twostage|exhaustive] | "+engineHelp)
+	scorerKind := fs.String("scorer", "default", "how to choose between the clusters a job could run on: default (fit, then the shorter wait) | cost (least price plus the cost of waiting; see --wait-value)")
+	trustHalfLife := fs.Duration("trust-half-life", agentlink.DefaultTrustHalfLife, "how fast what was seen of a site stops counting: a job a site took and did not start, or a wait that was not what it estimated, counts for half after this long. 0 keeps no record and ranks sites on what they say alone")
+	trustWindow := fs.Int("trust-window", agentlink.DefaultTrustWindow, "how many of the jobs a site last took its record holds. Fewer notices a site that stops delivering sooner, and is swayed more by one bad job")
+	trustFloor := fs.Float64("trust-floor", agentlink.DefaultTrustFloor, "a site where a job is less likely than this to start is held: sent no work, except one job now and then to find out whether it has recovered. 0 never holds a site")
+	waitValue := fs.Float64("wait-value", 0, "with --scorer cost: what an hour of a job starting sooner is worth, in the unit sites price in. 0 always takes the cheapest site")
 	dev := fs.Bool("dev", false, "dev/demo mode: dispatch every registered cluster through the emulator (no real backend, token, or cluster needed)")
 	_ = fs.Parse(args)
 	if err := checkAddresses(*addr, *publicURL); err != nil {
@@ -91,6 +99,7 @@ func serve(args []string, done <-chan struct{}) error {
 	var (
 		q         queue.Queue     = queue.NewMemory()
 		linkStore agentlink.Store = agentlink.NewMemory()
+		evStore   events.Store    = events.NewMemory(0)
 		durable   bool
 		makeRiver func(*manager.Manager) (manager.Dispatcher, func(context.Context) error, error)
 	)
@@ -112,6 +121,9 @@ func serve(args []string, done <-chan struct{}) error {
 		}
 		q = sq
 		if linkStore, err = agentlink.NewSQLite(ctx, db); err != nil {
+			return err
+		}
+		if evStore, err = events.NewSQLite(ctx, db); err != nil {
 			return err
 		}
 		durable = true
@@ -147,7 +159,27 @@ func serve(args []string, done <-chan struct{}) error {
 	if err != nil {
 		return err
 	}
+	var scorer score.Scorer
+	switch *scorerKind {
+	case "default":
+		if *waitValue != 0 {
+			return errors.New("--wait-value is for --scorer cost")
+		}
+	case "cost":
+		if *waitValue < 0 {
+			return errors.New("--wait-value cannot be negative")
+		}
+		scorer = score.Cost{WaitValuePerHour: *waitValue}
+		logger.Printf("scorer: cost (an hour of waiting is worth %g)", *waitValue)
+	default:
+		return fmt.Errorf("--scorer %q (want default or cost)", *scorerKind)
+	}
+	// Every change to a job, and everything said to or by a site, goes into
+	// one numbered log that clients read with a cursor (GET /v1/events).
+	evlog := events.New(evStore)
+	q = events.Recording(q, evlog)
 	m := &manager.Manager{
+		Scorer:      scorer,
 		Fleet:       graph.NewFleet(), // start EMPTY; clusters register at runtime
 		Queue:       q,
 		Matcher:     engine,
@@ -173,6 +205,7 @@ func serve(args []string, done <-chan struct{}) error {
 	// Hardened mode: an owner key turns on signed requests, signed jobspecs and
 	// site agents. Without it this is the open prototype server.
 	server := api.NewServer(m)
+	server.Events = evlog
 	certFile, keyFile := *tlsCert, *tlsKey
 	if *tlsAuto != "" {
 		var err error
@@ -189,8 +222,24 @@ func serve(args []string, done <-chan struct{}) error {
 		if !useTLS && !*insecureHTTP {
 			return fmt.Errorf("hardened mode needs TLS: pass --tls-cert/--tls-key or --tls-auto DIR (or --insecure-http for localhost testing)")
 		}
-		link := agentlink.New(linkStore, agentlink.Config{HeartbeatInterval: *heartbeat, StaleAfter: *offlineAfter, LostAfter: *lostAfter})
+		// The flag's 0 is "no record"; the link's 0 is "the default".
+		trust := *trustHalfLife
+		if trust < 0 || *trustWindow < 1 {
+			return errors.New("--trust-half-life cannot be negative, and --trust-window is at least 1")
+		}
+		if trust == 0 {
+			trust = -1
+		}
+		floor := *trustFloor
+		if floor < 0 || floor >= 1 {
+			return errors.New("--trust-floor is a chance: at least 0 and below 1")
+		}
+		if floor == 0 {
+			floor = -1
+		}
+		link := agentlink.New(linkStore, agentlink.Config{HeartbeatInterval: *heartbeat, StaleAfter: *offlineAfter, LostAfter: *lostAfter, TrustHalfLife: trust, TrustWindow: *trustWindow, TrustFloor: floor})
 		link.Logger = logger
+		link.OnRecord = events.FromLink(evlog, q)
 		agentlink.Wire(link, m)
 		if err := link.Restore(); err != nil {
 			return err

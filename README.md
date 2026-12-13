@@ -232,7 +232,7 @@ Every agent command, and where it is run:
 | `fluxq agents` | your machine | enrolled agents, their allocations, `ok` or why not |
 | `fluxq agent revoke --id A` | your machine | cuts an agent off; its work is planned again |
 | `FLUXQ_ENROLL_TOKEN=T fluxq agent init --dir D --principal PUB [--cluster NAME]` | the site | spends the token, makes the agent key, writes `policy.json` |
-| `fluxq agent run --dir D [--once] [--config FILE] [--long-poll] [--wait fcfs\|windowed] [--decline-over-wait 30m]` | the site | pulls offers, submits to the site's scheduler as you, reports back; the last two choose how the site estimates its wait and whether it turns work away (below) |
+| `fluxq agent run --dir D [--once] [--config FILE] [--long-poll] [--wait fcfs\|windowed] [--decline-over-wait 30m] [--return-after 2h] [--price 1.50]` | the site | pulls offers, submits to the site's scheduler as you, reports back; the last three choose how the site estimates its wait, whether it turns work away, and whether it hands back work that does not start (below) |
 | `fluxq agent options --dir D` | the site | the options in effect; writes the commented `agent.yaml` template if there is none |
 | `fluxq agent pause --dir D [--reason WHY]` | the site | the running agent takes no new work from its next pull on; jobs already there keep running and are still reported, and a job that was on its way waits for the site |
 | `fluxq agent resume --dir D` | the site | the agent takes work again |
@@ -405,8 +405,10 @@ would outlive the allocation is not started in it, and when the allocation ends
 it leaves the fleet and any job still inside is planned again. A job signed for
 the site (`--site hazel`) may run in the site's allocations too.
 
-The agent may decline an offer (`policy`, `over_limit`, `untrusted`, ...). A job
-declined by every site it was signed for fails with the last reason.
+The agent may decline an offer (`policy`, `over_limit`, `untrusted`, ...). A
+site that only says "not now" (it is full, its queue is too deep) is left
+alone for a while and asked again; a job fails when every site it could run
+at has refused it for a reason that will not change, and says the last one.
 
 **A site that stops pulling is offline.** The control plane only knows what
 an agent last told it. When an agent misses three heartbeats (`serve
@@ -434,10 +436,14 @@ where it starts sooner, and `fluxq satisfy` shows the estimate it used.
 
 ```
 $ ./bin/fluxq satisfy --file examples/job-hostname.json
-CLUSTER          SCORE   FREE-NOW FREE   WAIT     MATCHED
-birch            0.75    true     4      0s
-hazel            -1.25   true     4      20m0s
+CLUSTER          SCORE   FREE-NOW FREE   WAIT     EXPECT   TRUST  PRICE   MATCHED
+birch            0.75    true     4      0s       0s       1.00   -
+hazel            -1.25   true     4      20m0s    20m0s    1.00   -
 ```
+
+WAIT is what the site said. EXPECT and TRUST are the control plane's own,
+from what it has seen the site do (below), and EXPECT is what the ranking
+uses.
 
 The estimate is conservative on purpose. It plays the queue forward first
 come, first served, on whole nodes, taking each job's time limit as its run
@@ -446,6 +452,130 @@ early, so a job rarely waits longer than this says. The wait is one term of
 the score: a long queue outweighs a better fit, a few seconds does not, and no
 wait outweighs a subsystem the job asked for. An allocation you hold that is
 free now still comes first.
+
+### Choosing between sites: price against waiting
+
+A site may also say what one of its nodes costs you for an hour
+(`price_per_node_hour` in its options, or `agent run --price 1.50`): dollars
+for a cloud, 0 for a cluster where your time is already granted. `fluxq
+satisfy` shows it beside the wait.
+
+By default the price is only shown. Start the control plane with `--scorer
+cost` and it decides by it: for each site that could run a job it adds what
+the site would charge (price x nodes x the hours the job asks for) to what
+the waiting costs you (the wait expected there x `--wait-value`),
+and sends the job where the sum is least.
+
+```sh
+fluxq serve ... --scorer cost --wait-value 20   # an hour of starting sooner is worth 20
+```
+
+`--wait-value` is the one knob. At 0 the cheapest site wins however long its
+queue; as it grows, paying to start sooner wins for more and more jobs. A
+site that states no price is taken to cost nothing.
+
+### Trust: what a site did, against what it said
+
+A site's wait estimate and its taking of a job are both promises, and
+neither can be checked in advance. A cloud takes a job and has no capacity
+for it; a scheduler's estimate is built on time limits nobody reaches. So
+the control plane checks afterwards, by its own clock, and keeps a short
+record for each site: the last twelve jobs it took, whether each started or
+came back unstarted (handed back, never answered, or lost with the agent),
+how long a job that came back had been there, and for each that started the
+wait the site had estimated beside the wait it had.
+
+From that record it works out two things, and ranks on them in place of the
+site's word:
+
+- **the chance a job sent there now starts** (TRUST). A run of failures at a
+  site that otherwise delivers is read as an outage, and an outage that has
+  lasted a while is expected to last about as long again.
+- **whether the site is sent work at all.** When that chance is under one in
+  four (`--trust-floor`) the site is *held*: nothing is sent there, however
+  long the queue anywhere else, and `fluxq satisfy` says why. One job at a
+  time is risked on it to find out whether it has recovered, at gaps that
+  grow with how long it has been failing (between a quarter of an hour and
+  an hour at the defaults), and the first job it starts ends the hold.
+- **failing before the site says so.** A job that a site took and has not
+  started, for more than twice as long as any job it lately started took
+  (or twice the wait the site itself estimated, if longer), counts as a
+  failure while it stays unstarted. A cloud whose instances come up in two
+  minutes is seen to have stopped after about five, not when it gives up.
+- **the wait to expect** (EXPECT): the site's estimate, scaled by how its
+  estimates have turned out, plus the time a job should expect to lose to
+  work coming back. A site that says "no wait" and hands back half of what
+  it takes after ten minutes is expected to cost ten minutes.
+
+A site that declines a job has broken nothing (it said no before the job
+lost any time), and a job that ran and failed is not held against the site.
+Nothing a site says about itself can raise its standing. `fluxq agents`
+shows each site's record:
+
+```
+AGENT         CLUSTER  ...  TRUST                                        STATUS
+agt_3kZ...    cloud    ...  0.21 (started 9 of its last 12; waits x1.00)  ok
+agt_9pQ...    hazel    ...  1.00 (started 12 of its last 12; waits x0.31) ok
+```
+
+`fluxq serve --trust-half-life 30m --trust-window 12 --trust-floor 0.25`
+are the settings (how fast an outcome stops counting, how many are kept,
+and below what chance a site is held). `--trust-floor 0` never holds a
+site; `--trust-half-life 0` keeps no record and ranks on what sites say
+alone.
+
+### When a job fails: the site says what next
+
+A job that started and failed is not always the job's fault, and only the
+site can tell. So the site's agent says, with the failure, what it advises:
+
+- **stop**: the program exited badly, or ran out of the time it asked for.
+  Running it again would repeat it. The job is failed, as before.
+- **here**: the scheduler ended the job because of something under it (with
+  Flux, an `exec` exception: a node or broker lost). The remedy is at the
+  site, so the site applies it: the agent starts the job again itself, as
+  a new job in the same attempt, and tells the control plane that it has
+  and why. Nothing is placed again.
+- **elsewhere**: that has now happened twice, or the site could not keep
+  the job's resources. The site is struck off for this job and it is placed
+  on another; with no other, it fails and the note says why.
+
+Every report of a failure says why, as far as the site can tell (`exit`,
+`timeout`, `node`, `alloc`). A start the site makes itself is spent from
+the same allowance as any other: one signature starts a job at one site at
+most four times. When that is used up the site advises elsewhere. Only the Flux backend reads a cause so
+far; Slurm and Kubernetes sites always advise stop.
+
+### Following what happens: the event log
+
+Everything that happens to a job, and everything a site is sent or says, is
+one numbered event in one log. Read it with a cursor, and let the request
+wait for the next event instead of asking again and again:
+
+```bash
+./bin/fluxq events $S                            # everything so far
+./bin/fluxq events $S --follow --after -1        # from now on, as it happens
+./bin/fluxq events $S --follow --workflow run-7  # one workflow run (attributes.user.workflow in its jobspecs)
+./bin/fluxq events $S --job job-0001 --follow --until-done   # exits 0 if it completed, 1 if not
+./bin/fluxq jobs   $S --workflow run-7
+```
+
+```
+1      04:09:35  job.submitted      job-0001
+3      04:09:36  job.matched        job-0001#1 @alpha
+4      04:09:36  job.dispatching    job-0001#1 @alpha
+5      04:09:36  job.running        job-0001#1 @alpha  dispatched
+9      04:09:37  job.completed      job-0001#1 @alpha  [emu] MiniCluster COMPLETED; exit 0
+```
+
+Over HTTP it is `GET /v1/events?after=N&wait=30` with optional `job`,
+`workflow` and `kind` (`job.` for every job event, `site.` for the sites');
+the answer carries the cursor for the next request. A job's last event says
+why it ended (`cause`, `exit`), which is how a tool running a workflow tells
+a step that failed from a step a site lost: a job that is moved to another
+site keeps its id and shows `job.requeued` on the way. A site reports its
+states only when it pulls, so a short job may never be seen `running`.
+With `--queue sqlite` the log is kept in the same file as the jobs.
 
 ### The agent's options file
 
@@ -465,6 +595,8 @@ not silently ignored.
 #long_poll: false
 #wait: fcfs
 #decline_over_wait: 0s
+#return_after: 0s
+#price_per_node_hour: -1
 #kubernetes:
 #  kubeconfig: ""
 #  context: ""
@@ -490,8 +622,33 @@ more.
 | how long a new job would wait here | `--wait` | `fcfs` (default): the queue played forward first come, first served. `windowed`: that, corrected by how this agent's recent jobs really fared, over a sliding window, so it follows the site through the day |
 | whether to take an offer that policy allows | `--decline-over-wait 30m` | default: take all of it. With the flag, work that would wait in the shared queue longer than that is turned away, and the control plane offers it elsewhere |
 
-A job turned away by every site that could run it fails and says why; it is
-not held and tried again later.
+| whether to keep a job that is not starting | `--return-after 2h` | default: leave it in the queue. With the flag, a job the site took that has still not started after that long is removed from the shared queue and handed back, and the control plane places it again |
+
+Turning work away, or handing it back, says "not now" and nothing against
+the job. The control plane leaves that site alone for a while (the time the
+site suggests, five minutes if it suggests none) and offers the job to the
+next best site that could run it; when every such site has said not now, the
+job waits and the first of them is asked again when its time is up. `fluxq
+job ID` says which site that is and when. A job fails only when every site
+that could run it has refused it for a reason that will not change: it is
+outside the site's policy, or the site does not trust the signature.
+
+### Simulating a fleet
+
+`fluxq simulate` runs the real control plane and real site agents against
+sites that are made up, on a clock moved by hand: a cluster with a queue
+that other people use, a cloud that makes nodes on demand and does not
+always have them. A day of work takes seconds, costs nothing, and comes out
+the same for the same seed. It needs no server and no scheduler.
+
+```sh
+fluxq simulate --scenario examples/simulate/hpc-and-cloud.yaml --out results/
+```
+
+It is for experiments (what happens to work when a cloud has no capacity,
+how placement follows a site's queue), not a substitute for the tests,
+which run real schedulers. [docs/simulate.md](docs/simulate.md) says what in
+it is real, what is not, and what every key of a scenario means.
 
 ### Choosing the match engines
 

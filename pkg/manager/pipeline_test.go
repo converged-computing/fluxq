@@ -5,6 +5,7 @@ import (
 	"log"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/converged-computing/fluxq/pkg/graph"
 	"github.com/converged-computing/fluxq/pkg/jobspec"
@@ -223,5 +224,49 @@ func TestConcurrentDispatchFreeExactlyOnce(t *testing.T) {
 		if got := fm.count("alloc-" + id); got != 1 {
 			t.Fatalf("%s freed %d times, want exactly 1", id, got)
 		}
+	}
+}
+
+// A hand-back that only said "not now" frees what the job held and keeps the
+// cluster as somewhere it may go again, after the time given. It does not
+// use up the job's reschedules, and it cannot go on for ever.
+func TestNotNowHandBackIsBoundedOnItsOwn(t *testing.T) {
+	m, fm := newTestManager()
+	now := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+	m.Now = func() time.Time { return now }
+	m.cancelFn = func(graph.ClusterGraph, string) error { return nil }
+	seed(m, "j1", "a1", "h1")
+
+	m.rescheduleLater("j1", "c1 declined (declined): busy", 10*time.Minute)
+	j := stateOf(m, "j1")
+	if j.State != queue.Submitted || j.Deferrals != 1 || j.Reschedules != 0 || len(j.Declined) != 0 ||
+		j.ClusterID != "" || j.RemoteHandle != "" || j.AllocID != "" || fm.count("a1") != 1 {
+		t.Fatalf("after one not-now: %+v (freed %d)", j, fm.count("a1"))
+	}
+	if at := j.NotBefore["c1"]; !at.Equal(now.Add(10 * time.Minute)) {
+		t.Errorf("c1 may be asked again at %s, want ten minutes on", at)
+	}
+	if got := lastWhy(j.Note); got != "c1 declined (declined): busy" {
+		t.Errorf("the reason kept for the next note: %q", got)
+	}
+	if got := lastWhy(notNowNote + "every cluster ... at T; last: c1 declined (declined): busy"); got != "c1 declined (declined): busy" {
+		t.Errorf("the reason read back out of a waiting note: %q", got)
+	}
+
+	for i := 1; i < maxDeferrals; i++ {
+		j := stateOf(m, "j1")
+		j.State, j.ClusterID, j.AllocID = queue.Matched, "c1", "a1"
+		_ = m.Queue.Update(j)
+		m.rescheduleLater("j1", "busy", time.Minute)
+	}
+	if j := stateOf(m, "j1"); j.State != queue.Submitted || j.Deferrals != maxDeferrals || j.Reschedules != 0 {
+		t.Fatalf("after %d not-nows: %s deferrals=%d reschedules=%d", maxDeferrals, j.State, j.Deferrals, j.Reschedules)
+	}
+	j = stateOf(m, "j1")
+	j.State, j.ClusterID = queue.Matched, "c1"
+	_ = m.Queue.Update(j)
+	m.rescheduleLater("j1", "busy", time.Minute)
+	if j := stateOf(m, "j1"); j.State != queue.Failed {
+		t.Fatalf("handed back more than %d times, want Failed; got %s %q", maxDeferrals, j.State, j.Note)
 	}
 }

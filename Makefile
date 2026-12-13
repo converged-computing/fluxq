@@ -61,12 +61,12 @@ flux-test:       ## site agent and CLI tests against real Flux: each test starts
 
 agent-e2e:       ## site agent end to end: real binary, TLS, real Flux as the site (needs flux; no cgo)
 	mkdir -p bin && CGO_ENABLED=0 go build -o bin/fluxq ./cmd/fluxq
-	flux start --test-size=4 bash hack/e2e-agent.sh
+	flux start --test-size=4 bash test/e2e-agent.sh
 
 kubernetes-test: ## site agent on Kubernetes: backend tests and end to end against the cluster kubectl points at (CI uses kind; no cgo)
 	FLUXQ_REQUIRE_KUBERNETES=1 go test -count=1 -run Kubernetes ./pkg/siteagent/
 	mkdir -p bin && CGO_ENABLED=0 go build -o bin/fluxq-static ./cmd/fluxq
-	FLUXQ_BIN=./bin/fluxq-static bash hack/e2e-kubernetes.sh
+	FLUXQ_BIN=./bin/fluxq-static bash test/e2e-kubernetes.sh
 
 bench:           ## SimMatcher match benchmarks (offline, no toolchain)
 	@go test -run x -bench . -benchmem ./pkg/matcher/ > /tmp/fluxq-bench.txt 2>&1 || (cat /tmp/fluxq-bench.txt; exit 1)

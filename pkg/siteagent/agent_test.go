@@ -28,6 +28,7 @@ import (
 	"github.com/converged-computing/fluxq/pkg/agentlink"
 	"github.com/converged-computing/fluxq/pkg/api"
 	"github.com/converged-computing/fluxq/pkg/cluster"
+	"github.com/converged-computing/fluxq/pkg/events"
 	"github.com/converged-computing/fluxq/pkg/graph"
 	"github.com/converged-computing/fluxq/pkg/identity"
 	"github.com/converged-computing/fluxq/pkg/jobspec"
@@ -36,6 +37,7 @@ import (
 	"github.com/converged-computing/fluxq/pkg/policy"
 	"github.com/converged-computing/fluxq/pkg/protocol"
 	"github.com/converged-computing/fluxq/pkg/queue"
+	"github.com/converged-computing/fluxq/pkg/score"
 	"github.com/converged-computing/fluxq/pkg/siteagent"
 	"github.com/converged-computing/fluxq/pkg/transform"
 )
@@ -67,6 +69,7 @@ type rig struct {
 	mu     sync.Mutex
 	m      *manager.Manager
 	link   *agentlink.Link
+	events *events.Log
 	srv    *httptest.Server
 	server *api.Server
 	owner  ed25519.PrivateKey
@@ -100,16 +103,20 @@ func newRigWith(t *testing.T, engine matcher.Matcher) *rig {
 	r.flux, r.inst = site(t, 4)
 	r.pub, r.owner, _ = identity.GenerateKey()
 	fleet := graph.NewFleet()
-	r.m = &manager.Manager{Fleet: fleet, Queue: queue.NewMemory(), Matcher: engine,
+	r.events = events.New(events.NewMemory(0))
+	r.m = &manager.Manager{Fleet: fleet, Queue: events.Recording(queue.NewMemory(), r.events), Matcher: engine,
 		Policy: policy.FCFS{}, Trans: transform.Stub{},
 		Drivers: cluster.NewEmulatedRegistry(cluster.EmulatorConfig{}), Logger: log.New(io.Discard, "", 0)}
 	r.link = agentlink.New(agentlink.NewMemory(), agentlink.Config{HeartbeatInterval: hb})
 	r.link.Now = r.clock
+	r.link.OnRecord = events.FromLink(r.events, r.m.Queue)
+	r.m.Now = r.clock
 	agentlink.Wire(r.link, r.m)
 	r.server = api.NewServer(r.m)
 	r.server.Auth = api.NewAuth(r.pub)
 	r.server.Auth.Verifier.Now = r.clock
 	r.server.Link = r.link
+	r.server.Events = r.events
 	r.srv = httptest.NewServer(r.server.Routes())
 	t.Cleanup(r.srv.Close)
 	r.agent = r.enroll("hazel", r.dir, r.flux)
@@ -203,6 +210,25 @@ func (r *rig) job(id string) queue.Job {
 		r.t.Fatalf("job %s not found", id)
 	}
 	return j
+}
+
+// jobEvents reads the event log through the API, as a client would, and returns
+// the events of one job that are about the job itself, with their kinds.
+func (r *rig) jobEvents(id string) ([]events.Event, string) {
+	r.t.Helper()
+	code, out := r.call(r.owner, "GET", "/v1/events?kind=job.&limit=1000&job="+id, nil)
+	if code != http.StatusOK {
+		r.t.Fatalf("events: %d %s", code, out)
+	}
+	var page events.Page
+	if err := json.Unmarshal(out, &page); err != nil {
+		r.t.Fatal(err)
+	}
+	var kinds []string
+	for _, e := range page.Events {
+		kinds = append(kinds, strings.TrimPrefix(e.Kind, "job."))
+	}
+	return page.Events, strings.Join(kinds, " ")
 }
 
 func (r *rig) want(id string, st queue.State) queue.Job {
@@ -381,7 +407,7 @@ func TestCompromisedControlPlaneCannotRunItsOwnWork(t *testing.T) {
 func TestAPIRefusesEveryoneButTheOwner(t *testing.T) {
 	r := newRig(t)
 	_, stranger, _ := identity.GenerateKey()
-	for _, path := range []string{"/v1/jobs", "/v1/clusters", "/v1/agents", "/v1/audit"} {
+	for _, path := range []string{"/v1/jobs", "/v1/clusters", "/v1/agents", "/v1/audit", "/v1/events", "/v1/events?workflow=run-1&after=0"} {
 		if code, _ := r.call(nil, "GET", path, nil); code != http.StatusUnauthorized {
 			t.Errorf("%s unsigned: want 401, got %d", path, code)
 		}
@@ -1293,13 +1319,107 @@ func TestPolicyComesBeforeAnyDecider(t *testing.T) {
 	r.m.Step()
 	r.pull()
 	r.pull()
-	r.m.Step() // nowhere else to offer it
-	if j := r.job(no); j.State != queue.Failed || !strings.Contains(j.Note, "busy thinking") || !strings.Contains(j.Note, protocol.CodeDeclined) {
-		t.Errorf("a job the site declined: %s %q", j.State, j.Note)
+	// Nowhere else to offer it. "Not now" is not a refusal: the job waits
+	// for the site and says which, when, and what the site said.
+	r.m.Step()
+	j := r.job(no)
+	if j.State != queue.Submitted || !strings.Contains(j.Note, "busy thinking") || !strings.Contains(j.Note, protocol.CodeDeclined) ||
+		!strings.Contains(j.Note, "hazel is asked again at") || len(j.Declined) != 0 || j.Deferrals != 1 || j.Reschedules != 0 {
+		t.Fatalf("a job the site declined for now: %s %q %+v", j.State, j.Note, j)
 	}
 	if n := r.inst.Count(); n != 1 {
 		t.Errorf("flux has %d jobs; a declined job must not be submitted", n)
 	}
+	// The site asked to be left for two minutes, and is.
+	d.answer = siteagent.Decision{Accept: true}
+	r.advance(time.Minute)
+	r.pull()
+	r.pull()
+	if len(d.asked) != 2 {
+		t.Fatalf("the site was asked again before the time it gave: asked %d times", len(d.asked))
+	}
+	// When the time is up it is offered the same job again, as a new attempt.
+	r.advance(61 * time.Second)
+	r.pull()
+	r.pull()
+	r.pull()
+	if len(d.asked) != 3 {
+		t.Fatalf("the site was asked %d times; want a third, after its two minutes", len(d.asked))
+	}
+	if got := r.job(no); got.RemoteHandle != no+"#2" {
+		t.Errorf("the second offer is attempt 2: handle %q (%s %q)", got.RemoteHandle, got.State, got.Note)
+	}
+	if res := r.inst.WaitResult(r.inst.WaitCount(2)[0].ID); res != "COMPLETED" {
+		t.Errorf("the job, taken the second time, ended %s", res)
+	}
+}
+
+// A site can give back work it took. hazel takes a job, its queue does not
+// move, and after the site's own limit the agent removes the job from the
+// queue and hands it back unstarted. The job is not failed and hazel is not
+// struck off: it is left alone for a while and then asked again.
+func TestSiteHandsBackAJobThatDoesNotStart(t *testing.T) {
+	r := newRig(t)
+	r.agent.ReturnAfter = 10 * time.Minute
+	r.pull()
+	r.inst.Hold() // the site's queue stops moving
+
+	id := r.submit(jobJSON(1, 60, "hostname"))
+	r.m.Step()
+	r.pull()
+	r.pull()
+	r.want(id, queue.Pending)
+	native := r.inst.WaitCount(1)[0].ID
+
+	// Inside the limit it is left where it is.
+	r.advance(9 * time.Minute)
+	r.pull()
+	r.want(id, queue.Pending)
+	if j, _ := r.inst.Job(native); j.State == "INACTIVE" {
+		t.Fatalf("the job was removed before the limit: %+v", j)
+	}
+
+	// Past it, the agent takes it out of the queue: Flux itself says so.
+	r.advance(2 * time.Minute)
+	r.pull()
+	if res := r.inst.WaitResult(native); res != "CANCELED" {
+		t.Fatalf("the job handed back is %s at the site, want CANCELED", res)
+	}
+	r.pull() // the scheduler confirms it gone; the agent reports it returned
+	r.m.Step()
+	j := r.job(id)
+	if j.State != queue.Submitted || len(j.Declined) != 0 || j.Deferrals != 1 || j.Reschedules != 0 ||
+		!strings.Contains(j.Note, "handed the job back unstarted") || !strings.Contains(j.Note, "hazel is asked again at") {
+		t.Fatalf("a job handed back: %s %q %+v", j.State, j.Note, j)
+	}
+	if at := j.NotBefore["hazel"]; at.Sub(r.clock()) < 9*time.Minute || at.Sub(r.clock()) > 10*time.Minute {
+		t.Errorf("hazel is left alone until %s (now %s); want about its ten minutes", at, r.clock())
+	}
+	// Nothing was learned about the queue from a job that never started.
+	if seen := r.agent.WaitObservations(); len(seen) != 0 {
+		t.Errorf("a returned job was recorded as an observed wait: %+v", seen)
+	}
+
+	// The queue moves again; when hazel's time is up the job goes back
+	// there and runs.
+	r.inst.Release()
+	r.advance(10*time.Minute + time.Second)
+	r.pull()
+	r.pull()
+	r.pull()
+	jobs := r.inst.WaitCount(2)
+	var second string
+	for _, fj := range jobs {
+		if fj.ID != native {
+			second = fj.ID
+		}
+	}
+	if res := r.inst.WaitResult(second); res != "COMPLETED" {
+		t.Fatalf("the job, offered again, ended %s", res)
+	}
+	r.pull()
+	r.pull()
+	r.want(id, queue.Completed)
 }
 
 // A site that will not take work that would sit in its queue: hazel is deep
@@ -1311,14 +1431,16 @@ func TestSiteDeclinesWorkThatWouldWaitTooLong(t *testing.T) {
 	r.inst.WaitState(busy, "RUN")
 	r.pull()
 
-	// Signed for hazel alone, it has nowhere else to go, and says why.
+	// Signed for hazel alone, it has nowhere else to go. It is not failed:
+	// it waits for hazel, and says why.
 	id := r.submitFor(jobJSON(1, 60, "hostname"), "hazel")
 	r.m.Step()
 	r.pull()
 	r.pull()
 	r.m.Step() // nowhere else to offer it
-	if j := r.job(id); j.State != queue.Failed || !strings.Contains(j.Note, "takes no work that would wait over 300s") {
-		t.Fatalf("declined at its only site: %s %q", j.State, j.Note)
+	if j := r.job(id); j.State != queue.Submitted || !strings.Contains(j.Note, "takes no work that would wait over 300s") ||
+		!strings.Contains(j.Note, "hazel is asked again at") {
+		t.Fatalf("declined for now at its only site: %s %q", j.State, j.Note)
 	}
 	if n := r.inst.Count(); n != 1 {
 		t.Fatalf("hazel's flux has %d jobs, want only the one that was there", n)
@@ -1345,4 +1467,207 @@ func TestSiteDeclinesWorkThatWouldWaitTooLong(t *testing.T) {
 		t.Fatalf("the job at birch ended %s", res)
 	}
 	r.inst.Flux("cancel", "--all")
+}
+
+// A site may say what a node costs. It is the site's statement, made in its
+// options, carried on its heartbeat, and shown beside its wait when the
+// control plane is asked where a job could go.
+func TestSiteStatesItsPrice(t *testing.T) {
+	r := newRig(t)
+	r.pull()
+	spec := mustSpec(t, jobJSON(1, 60, "hostname"))
+	if c := r.m.Satisfy(spec); len(c) != 1 || c[0].PricePerNodeHour != nil {
+		t.Fatalf("a site that has said nothing about price: %+v", c)
+	}
+	price := 1.5
+	r.agent.Price = &price
+	r.advance(time.Second) // a heartbeat no newer than the last is not read
+	r.pull()
+	c := r.m.Satisfy(spec)
+	if len(c) != 1 || c[0].PricePerNodeHour == nil || *c[0].PricePerNodeHour != 1.5 {
+		t.Fatalf("after the site stated 1.5: %+v", c)
+	}
+	// With the cost scorer the price is what the site scores: one node for
+	// a minute at 1.5 an hour, and no wait.
+	r.m.Scorer = score.Cost{WaitValuePerHour: 10}
+	if c := r.m.Satisfy(spec); c[0].Score != -1.5/60 {
+		t.Errorf("score %v, want %v", c[0].Score, -1.5/60)
+	}
+	r.agent.Price = nil
+	r.advance(time.Second)
+	r.pull()
+	if c := r.m.Satisfy(spec); c[0].PricePerNodeHour != nil {
+		t.Errorf("a price the site stopped stating is still shown: %v", *c[0].PricePerNodeHour)
+	}
+}
+
+// A job that started and failed: the site says what should happen next, and
+// only the site can. A program that exits badly is the job's failure and the
+// job is failed. A job Flux ends because of something under it is not: the
+// site starts it again itself and says so, and if that fails the same way
+// it advises running it somewhere else. Every step is real Flux.
+func TestSiteAdvisesWhatToDoWithAFailedJob(t *testing.T) {
+	r := newRig(t)
+	r.pull()
+
+	// The program itself fails.
+	bad := r.submit(jobJSON(1, 60, "false"))
+	r.m.Step()
+	r.pull()
+	native := r.inst.WaitCount(1)[0].ID
+	r.inst.WaitResult(native)
+	r.pull()
+	r.m.Step()
+	if j := r.want(bad, queue.Failed); j.Reschedules != 0 || j.Deferrals != 0 || !strings.Contains(j.Note, "exit 1") {
+		t.Fatalf("a program that exits 1: %q %+v", j.Note, j)
+	}
+
+	// Flux ends a running job with an exec exception, as it does when a
+	// node is lost under it.
+	id := r.submit(jobJSON(1, 600, "sleep", "300"))
+	r.m.Step()
+	r.pull()
+	first := r.inst.WaitFor("the second job", func(js []fluxtest.Job) bool { return len(js) == 2 })
+	var one string
+	for _, j := range first {
+		if j.ID != native {
+			one = j.ID
+		}
+	}
+	r.inst.WaitState(one, "RUN")
+	r.pull()
+	r.m.Step()
+	r.want(id, queue.Running)
+	r.inst.Flux("job", "raise", "--type=exec", "--severity=0", one)
+	r.inst.WaitResult(one)
+	r.pull()
+	r.m.Step()
+	// The site starts it again itself, as a new Flux job in the same
+	// attempt, and tells the control plane. Nothing is placed again.
+	all := r.inst.WaitFor("the third job", func(js []fluxtest.Job) bool { return len(js) == 3 })
+	var two string
+	for _, x := range all {
+		if x.ID != native && x.ID != one {
+			two = x.ID
+		}
+	}
+	r.m.Step()
+	j := r.job(id)
+	if j.State != queue.Pending || j.Deferrals != 0 || j.Reschedules != 0 || len(j.Declined) != 0 ||
+		!strings.Contains(j.Note, "started again at the site") || !strings.Contains(j.Note, "start 2 of 4 here") {
+		t.Fatalf("after the site lost the job once: %s %q %+v", j.State, j.Note, j)
+	}
+	r.inst.WaitState(two, "RUN")
+	r.pull()
+	r.m.Step()
+	r.want(id, queue.Running)
+	r.inst.Flux("job", "raise", "--type=exec", "--severity=0", two)
+	r.inst.WaitResult(two)
+	r.pull()
+	r.m.Step()
+	// Twice is enough: the site says to take it somewhere else, and is
+	// struck off for this job. Here there is nowhere else, so it is over,
+	// and the note says why.
+	r.m.Step()
+	j = r.job(id)
+	if j.State != queue.Failed || !strings.Contains(j.Note, "somewhere else") || len(j.Declined) != 1 || j.Declined[0] != "hazel" {
+		t.Fatalf("after the site lost the job twice: %s %q %+v", j.State, j.Note, j)
+	}
+
+	// A tool running a workflow reads all of this from the event log, and
+	// has to be able to tell the two failures apart: the first is its own
+	// step's and it may run the step again; the second was the sites'.
+	evs, kinds := r.jobEvents(bad)
+	// The control plane sees a site's states only at each pull, so a job
+	// this short may never be seen pending or running.
+	if !strings.HasPrefix(kinds, "submitted matched dispatching offered") || !strings.HasSuffix(kinds, " failed") {
+		t.Errorf("events of the job whose program failed: %s", kinds)
+	}
+	if last := evs[len(evs)-1]; last.Cause != "exit" || last.Exit == nil || *last.Exit != 1 || last.Cluster != "hazel" || !last.Terminal() {
+		t.Errorf("its last event must say the program exited 1 at hazel: %+v", last)
+	}
+	if j := r.job(bad); j.Cause != "exit" || j.Exit == nil || *j.Exit != 1 {
+		t.Errorf("the job record must say so too: cause %q exit %v", j.Cause, j.Exit)
+	}
+	evs, kinds = r.jobEvents(id)
+	if kinds != "submitted matched dispatching offered running pending running requeued failed" {
+		t.Errorf("events of the job the site lost twice: %s", kinds)
+	}
+	for _, e := range evs {
+		switch {
+		case e.Kind == "job.requeued" && (e.Cluster != "hazel" || e.Attempt != 1 || e.From != "running"):
+			t.Errorf("the requeue must name the attempt that ended and where: %+v", e)
+		case e.Kind == "job.failed" && (e.Cause == "exit" || e.Exit != nil):
+			t.Errorf("a job the sites failed must not read as its program's failure: %+v", e)
+		}
+	}
+	// What the site itself said is in the same log, in order with it.
+	code, out := r.call(r.owner, "GET", "/v1/events?kind=site.update&limit=1000&job="+id, nil)
+	var page events.Page
+	if code != http.StatusOK || json.Unmarshal(out, &page) != nil {
+		t.Fatalf("site events: %d %s", code, out)
+	}
+	causes := 0
+	for _, e := range page.Events {
+		if e.Cause == "node" && e.Cluster == "hazel" {
+			causes++
+		}
+	}
+	if causes < 2 {
+		t.Errorf("the site's two reports of a job lost under it must be in the log with their cause, got %d in %+v", causes, page.Events)
+	}
+}
+
+// A reader waiting on the event log hears of a job's end as it is recorded,
+// without asking again.
+func TestEventLogWakesAWaitingReader(t *testing.T) {
+	r := newRig(t)
+	r.pull()
+	_, out := r.call(r.owner, "GET", "/v1/events?after=-1", nil)
+	var start events.Page
+	if err := json.Unmarshal(out, &start); err != nil || start.Next == 0 {
+		t.Fatalf("after=-1 must give the present cursor: %s", out)
+	}
+	type answer struct {
+		page events.Page
+		took time.Duration
+	}
+	heard := make(chan answer, 1)
+	go func() {
+		t0 := time.Now()
+		req, _ := http.NewRequest("GET", fmt.Sprintf("%s/v1/events?after=%d&kind=job.completed&wait=30", r.srv.URL, start.Next), nil)
+		identity.SignRequest(req, nil, identity.KeyID(r.pub), r.owner, r.clock())
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			heard <- answer{}
+			return
+		}
+		defer resp.Body.Close()
+		var p events.Page
+		_ = json.NewDecoder(resp.Body).Decode(&p)
+		heard <- answer{p, time.Since(t0)}
+	}()
+	id := r.submit(jobJSON(1, 60, "true"))
+	r.m.Step()
+	r.pull()
+	r.inst.WaitResult(r.inst.WaitCount(1)[0].ID)
+	select {
+	case a := <-heard:
+		t.Fatalf("the reader was answered before the job ended: %+v", a.page)
+	default:
+	}
+	r.pull()
+	r.m.Step()
+	r.want(id, queue.Completed)
+	select {
+	case a := <-heard:
+		if len(a.page.Events) != 1 || a.page.Events[0].Job != id || a.page.Events[0].Exit == nil || *a.page.Events[0].Exit != 0 {
+			t.Fatalf("want the one completion, of %s, with exit 0: %+v", id, a.page)
+		}
+		if a.page.Next < a.page.Events[0].Seq {
+			t.Errorf("the next cursor (%d) must not be behind the event given (%d)", a.page.Next, a.page.Events[0].Seq)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("a waiting reader must be answered when the event is recorded, not at its timeout")
+	}
 }
