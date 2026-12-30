@@ -34,7 +34,7 @@ import (
 	"github.com/converged-computing/fluxq/pkg/protocol"
 )
 
-const Version = "0.1.0"
+const Version = "0.1.1"
 
 // Config is what enrollment leaves on disk. None of it is secret.
 type Config struct {

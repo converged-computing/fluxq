@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "fluxq-client"
-version = "0.1.0"
+version = "0.1.1"
 description = "fluxq Python client. `select` chooses the best container per application; `prepare` has an agent carry out an instruction at each site by writing the jobs that do it."
 readme = "README.md"
 requires-python = ">=3.10"
