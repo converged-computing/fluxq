@@ -66,7 +66,7 @@ func TestWindowedLearnsHowWrongTheSimpleEstimateHasBeen(t *testing.T) {
 }
 
 func TestWaitEstimatorsByName(t *testing.T) {
-	for name, want := range map[string]string{"": "fcfs", "fcfs": "fcfs", "windowed": "windowed"} {
+	for name, want := range map[string]string{"": "scheduler", "scheduler": "scheduler", "fcfs": "fcfs", "windowed": "windowed"} {
 		e, err := WaitEstimatorFor(name)
 		if err != nil || e.Name() != want {
 			t.Errorf("WaitEstimatorFor(%q): %v %v", name, e, err)

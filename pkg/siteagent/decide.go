@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math"
 	"sort"
+	"time"
 
 	"github.com/converged-computing/fluxq/pkg/protocol"
 )
@@ -50,8 +51,32 @@ type WaitEstimator interface {
 	Estimate(q QueueState, shapes []int, seen []WaitObservation) []int
 }
 
-// FCFS is the default estimate: the queue played forward first come, first
-// served (EstimateWait). It ignores what was seen.
+// Scheduler is the default: the agent estimates nothing. It reports only
+// what the site's own scheduler says: when a job like this would start,
+// where the scheduler can be asked that without submitting one (StartAsker),
+// and for each job that is waiting, the start time the scheduler has planned
+// for it. Where the scheduler says nothing, nothing is reported.
+type Scheduler struct{}
+
+func (Scheduler) Name() string { return "scheduler" }
+func (Scheduler) Estimate(_ QueueState, shapes []int, _ []WaitObservation) []int {
+	out := make([]int, len(shapes))
+	for i := range out {
+		out[i] = -1
+	}
+	return out
+}
+
+// StartAsker is a Backend whose scheduler can be asked when a job would
+// start if it were submitted now, without submitting it.
+type StartAsker interface {
+	WouldStart(nodes, limitS int, queue, bank string) (at time.Time, known bool, err error)
+}
+
+// FCFS is a model, not the scheduler's word, and is used only when asked
+// for: the queue played forward in the scheduler's
+// order, with backfill (EstimateWait). It ignores what was seen. (The name is
+// from when it did not backfill; it is kept because options files use it.)
 type FCFS struct{}
 
 func (FCFS) Name() string { return "fcfs" }
@@ -152,12 +177,14 @@ func median(xs []float64) float64 {
 // WaitEstimatorFor is an estimator by name (`fluxq agent run --wait`).
 func WaitEstimatorFor(name string) (WaitEstimator, error) {
 	switch name {
-	case "", "fcfs":
+	case "", "scheduler":
+		return Scheduler{}, nil
+	case "fcfs":
 		return FCFS{}, nil
 	case "windowed":
 		return Windowed{}, nil
 	}
-	return nil, fmt.Errorf("unknown wait estimator %q (want fcfs or windowed)", name)
+	return nil, fmt.Errorf("unknown wait estimator %q (want scheduler, fcfs or windowed)", name)
 }
 
 // OfferFacts is what a Decider is told about an offer. Every offer it sees

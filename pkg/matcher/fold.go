@@ -328,13 +328,23 @@ var one = jobspec.Jobspec{Version: 1, Resources: jobspec.Containment(1, 1, 0, 0)
 
 // ---- the seam ----
 
-func (m *FoldMatcher) Evaluate(js jobspec.Jobspec) []Candidate {
+func (m *FoldMatcher) Evaluate(js jobspec.Jobspec) []Candidate { return m.evaluate(js, nil) }
+
+// EvaluateOn is Evaluate for the clusters named only.
+func (m *FoldMatcher) EvaluateOn(js jobspec.Jobspec, clusters []string) []Candidate {
+	return m.evaluate(js, among(clusters))
+}
+
+func (m *FoldMatcher) evaluate(js jobspec.Jobspec, want map[string]bool) []Candidate {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	out := make([]Candidate, 0, len(m.order))
 	bare := js
 	bare.Requires = nil
 	for _, id := range m.order {
+		if want != nil && !want[id] {
+			continue
+		}
 		c := m.clusters[id]
 		cand := Candidate{Cluster: id}
 		if c.g == nil {

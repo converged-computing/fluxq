@@ -100,14 +100,14 @@ func TestAnAgentCannotFloodTheControlPlane(t *testing.T) {
 
 	// Lists the agent reports about itself are cut, and their text cleaned.
 	hb := protocol.Heartbeat{Limits: protocol.Limits{Accounts: []string{"ok", "\x1b[2Jgone"}}}
-	for i := 0; i < 500; i++ {
+	for i := 0; i < 5000; i++ {
 		hb.ETABuckets = append(hb.ETABuckets, protocol.ETABucket{Partition: "p\x1b[31m", Nodes: 1})
 	}
 	if _, err := l.Sync(hazel, beat(t, c, hazel, hb), 0); err != nil {
 		t.Fatal(err)
 	}
 	a, _ := l.Store.GetAgent(hazel)
-	if len(a.ETABuckets) > maxListed || strings.ContainsRune(a.ETABuckets[0].Partition, 0x1b) || strings.ContainsRune(a.Limits.Accounts[1], 0x1b) {
+	if len(a.ETABuckets) > maxBuckets || strings.ContainsRune(a.ETABuckets[0].Partition, 0x1b) || strings.ContainsRune(a.Limits.Accounts[1], 0x1b) {
 		t.Errorf("agent lists were stored as sent: %d buckets, %q, %q", len(a.ETABuckets), a.ETABuckets[0].Partition, a.Limits.Accounts[1])
 	}
 }

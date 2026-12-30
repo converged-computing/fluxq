@@ -4,8 +4,11 @@
 //
 //   - request set: every subsystem a job requests MUST satisfy for a cluster to
 //     be a candidate (feasibility). This is a SATISFY traversal — side-effect
-//     free — so Evaluate can fan out across the whole fleet in parallel and be
-//     repeated freely (that is what /assess uses).
+//     free — and each subsystem is a graph of its own, so Evaluate asks every
+//     subsystem of every cluster at the same time (together.go) and can be
+//     repeated freely (that is what /assess uses). FoldMatcher is the
+//     exception: it folds a cluster's subsystems into one graph, and asks
+//     the clusters one after another.
 //   - countable vs descriptive: a subsystem is Descriptive=false (countable:
 //     resources are consumed and must be scheduled/accounted, e.g. containment)
 //     or Descriptive=true (satisfy-only: just confirm it exists, e.g. network).
@@ -55,8 +58,54 @@ type Candidate struct {
 	// EstWaitS is how long the cluster itself says this job would wait in
 	// its queue before starting, in seconds. Nil when it has not said: a
 	// cluster with no agent, or an allocation, where FreeNow is exact.
-	EstWaitS *int    `json:"est_wait_s,omitempty"`
-	Score    float64 `json:"score"`
+	EstWaitS *int `json:"est_wait_s,omitempty"`
+	// PricePerNodeHour is what the cluster itself says one of its nodes
+	// costs for an hour. Nil when it has not said.
+	PricePerNodeHour *float64 `json:"price_per_node_hour,omitempty"`
+	// Trust and ExpectedWaitS are the control plane's own, from what it has
+	// seen the cluster do with work it took (agentlink.Trust). Trust is the
+	// chance a job the cluster takes starts there. ExpectedWaitS is its wait
+	// estimate corrected by how its estimates have turned out, plus the time
+	// a job should expect to lose to work handed back. Nil where no record is
+	// kept.
+	Trust         *float64 `json:"trust,omitempty"`
+	ExpectedWaitS *int     `json:"expected_wait_s,omitempty"`
+	// WaitFrom says where ExpectedWaitS came from: what the site said, the
+	// control plane's own estimate, an assumption. LearnedWaitS is that
+	// estimate (from how long jobs sent there took to start), given
+	// whether or not it is what was used, so the two can be compared.
+	WaitFrom     string `json:"wait_from,omitempty"`
+	LearnedWaitS *int   `json:"learned_wait_s,omitempty"`
+	// Out is how many jobs the control plane has sent to the cluster that
+	// have not started there. The nodes they ask for are already taken
+	// off FreeNodes: the site will give them those nodes, it has not yet.
+	Out   int     `json:"out,omitempty"`
+	Score float64 `json:"score"`
+	// Queues is the cluster's own wait for this job in each queue its
+	// policy lets work into, in the order the site lists them: a job that
+	// names no queue goes to the first. EstWaitS above is for the queue the
+	// job names, or that first one. Empty where the site lists no queues.
+	Queues []QueueWait `json:"queues,omitempty"`
+}
+
+// QueueWait is how long a cluster says a job would wait in one of its
+// queues. EstWaitS is nil where it has said nothing for a job this size.
+type QueueWait struct {
+	Queue    string `json:"queue"`
+	EstWaitS *int   `json:"est_wait_s,omitempty"`
+}
+
+// WaitS is how long the job is expected to wait at the cluster, in seconds:
+// the control plane's own expectation where it has one, otherwise what the
+// cluster said.
+func (c Candidate) WaitS() (int, bool) {
+	if c.ExpectedWaitS != nil {
+		return *c.ExpectedWaitS, true
+	}
+	if c.EstWaitS != nil {
+		return *c.EstWaitS, true
+	}
+	return 0, false
 }
 
 // The match seam is split along the line between what the control plane can
@@ -79,6 +128,47 @@ type Candidate struct {
 // for /satisfy and on every schedule tick.
 type Evaluator interface {
 	Evaluate(js jobspec.Jobspec) []Candidate
+}
+
+// Narrower is an OPTIONAL Evaluator capability: ask only the clusters named,
+// so a job is not matched against a cluster it could not be sent to anyway
+// (one it was not signed for, one that turned it down, one that is full).
+// Clusters not registered are left out of the answer.
+type Narrower interface {
+	EvaluateOn(js jobspec.Jobspec, clusters []string) []Candidate
+}
+
+// EvaluateOn asks e about the clusters named and no others. No clusters is
+// no question: the engine is not called. An engine that cannot narrow its
+// search is asked about the whole fleet and the rest is dropped, so the
+// answer is the same either way and only the work differs.
+func EvaluateOn(e Evaluator, js jobspec.Jobspec, clusters []string) []Candidate {
+	if len(clusters) == 0 {
+		return nil
+	}
+	if n, ok := e.(Narrower); ok {
+		return n.EvaluateOn(js, clusters)
+	}
+	want := among(clusters)
+	out := make([]Candidate, 0, len(clusters))
+	for _, c := range e.Evaluate(js) {
+		if want[c.Cluster] {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+// among is the set of the clusters named; nil (every cluster) for none.
+func among(clusters []string) map[string]bool {
+	if clusters == nil {
+		return nil
+	}
+	want := make(map[string]bool, len(clusters))
+	for _, id := range clusters {
+		want[id] = true
+	}
+	return want
 }
 
 // Allocator commits countable resources on one chosen cluster.

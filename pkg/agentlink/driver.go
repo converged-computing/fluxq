@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/converged-computing/fluxq/pkg/cluster"
 	"github.com/converged-computing/fluxq/pkg/graph"
@@ -52,8 +53,8 @@ func (d *Driver) Submit(graph.ClusterGraph, cluster.Content) (string, error) {
 // native job from that, so nothing the control plane writes is ever executed
 // at a site.
 func (d *Driver) SubmitJob(target graph.ClusterGraph, j queue.Job) (string, queue.State, error) {
-	attempt := j.Reschedules + 1
-	w, err := d.Link.Offer(target.ID, j.ID, attempt, j.Signed)
+	attempt := j.Reschedules + j.Deferrals + 1
+	w, err := d.Link.OfferAsk(target.ID, j.ID, attempt, j.Signed, Ask{Nodes: max(j.Spec.Nodes(), 1), Queue: j.Spec.Queue(), LimitS: int(j.Spec.Duration() / time.Second)})
 	if err != nil {
 		return "", "", err
 	}
@@ -72,6 +73,48 @@ func (d *Driver) Status(_ graph.ClusterGraph, h string) (queue.State, string, er
 	return w.State, w.Note, nil
 }
 
+// Outcome is why an ended attempt ended, as its site said (cluster.Outcomer).
+func (d *Driver) Outcome(_ graph.ClusterGraph, h string) (string, *int) {
+	work, attempt, err := parseHandle(h)
+	if err != nil {
+		return "", nil
+	}
+	w, err := d.Link.Status(work, attempt)
+	if err != nil {
+		return "", nil
+	}
+	cause := w.Cause
+	var exit *int
+	if w.Exit != nil {
+		code := w.Exit.Code
+		exit = &code
+		if cause == "" && w.State == queue.Failed {
+			cause = "exit" // the site gave an exit code and no other reason
+		}
+	}
+	return cause, exit
+}
+
+// Deferred says whether a rejected attempt was only "not now", and how long
+// the site should be left alone (cluster.Deferrer).
+func (d *Driver) Deferred(_ graph.ClusterGraph, h string) (time.Duration, bool) {
+	work, attempt, err := parseHandle(h)
+	if err != nil {
+		return 0, false
+	}
+	return d.Link.Deferred(work, attempt)
+}
+
+// TakenBack says whether a rejected attempt came back because we asked the
+// site for it (Link.TakenBack).
+func (d *Driver) TakenBack(_ graph.ClusterGraph, h string) bool {
+	work, attempt, err := parseHandle(h)
+	if err != nil {
+		return false
+	}
+	return d.Link.TakenBack(work, attempt)
+}
+
 func (d *Driver) Cancel(_ graph.ClusterGraph, h string) error {
 	work, attempt, err := parseHandle(h)
 	if err != nil {
@@ -80,7 +123,37 @@ func (d *Driver) Cancel(_ graph.ClusterGraph, h string) error {
 	return d.Link.Cancel(work, attempt, "cancelled by the control plane")
 }
 
-// Logs are not carried by the protocol yet: output stays on the site.
-func (d *Driver) Logs(graph.ClusterGraph, string) (string, error) {
-	return "", errors.New("logs are not fetched from site agents yet; read them at the site")
+// Withdraw asks the site for an attempt back that it has not started, to be
+// placed again (Link.Withdraw).
+func (d *Driver) Withdraw(_ graph.ClusterGraph, h, why string, retry time.Duration) (bool, error) {
+	work, attempt, err := parseHandle(h)
+	if err != nil {
+		return false, err
+	}
+	return d.Link.Withdraw(work, attempt, why, retry)
+}
+
+// Logs returns the end of what the job wrote, which its site sends when
+// the job ends. Nothing is fetched: the agent only pulls, so there is no
+// output to show while a job is still running, and none from a site that
+// keeps output to itself, which is the default.
+func (d *Driver) Logs(_ graph.ClusterGraph, h string) (string, error) {
+	work, attempt, err := parseHandle(h)
+	if err != nil {
+		return "", err
+	}
+	out, cut, state, ok := d.Link.Output(work, attempt)
+	switch {
+	case !ok:
+		return "", fmt.Errorf("no record of %s", h)
+	case out != "":
+		if cut {
+			out = "[earlier output is not shown: only the end of it leaves the site]\n" + out
+		}
+		return out, nil
+	case state == queue.Completed || state == queue.Failed:
+		return "", errors.New("the job ended and its site sent no output: it wrote none, or the site keeps output to itself (the default; send_output: true in its policy.json lets it leave), or its agent is older than this")
+	default:
+		return "", fmt.Errorf("the job is %s: a site sends a job's output when the job ends", state)
+	}
 }

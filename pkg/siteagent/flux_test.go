@@ -470,3 +470,39 @@ func TestFluxQueueAndTheWaitItImplies(t *testing.T) {
 	}
 	inst.Flux("cancel", "--all")
 }
+
+// The site's own choice of queue, on real Flux: a job that names no queue is
+// put in the one the site chose and not the scheduler's default, and a job
+// that names one keeps it.
+func TestFluxPutsAJobInTheQueueTheSiteChose(t *testing.T) {
+	inst := fluxtest.StartQueues(t, 2, "pbatch", "pdebug") // pbatch is Flux's default
+	f := Flux{URI: inst.URI, Timeout: 30 * time.Second}
+	submit := func(signed []byte, work string) string {
+		t.Helper()
+		spec, err := withSiteDefaults(signed, "pdebug", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		native, err := f.Render(spec, work, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		id, err := f.Submit(native)
+		if err != nil {
+			t.Fatal(err)
+		}
+		inst.WaitResult(id)
+		return inst.Flux("jobs", "-a", "--no-header", "--format={queue}", id)
+	}
+	plain := fluxJob(t, 60, "hostname")
+	if q := submit(plain, "w1"); q != "pdebug" {
+		t.Errorf("a job that names no queue went to %q, not the queue the site chose", q)
+	}
+	var doc map[string]any
+	_ = json.Unmarshal(plain, &doc)
+	doc["attributes"].(map[string]any)["system"].(map[string]any)["queue"] = "pbatch"
+	named, _ := json.Marshal(doc)
+	if q := submit(named, "w2"); q != "pbatch" {
+		t.Errorf("a job that names pbatch went to %q", q)
+	}
+}

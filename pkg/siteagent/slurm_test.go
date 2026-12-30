@@ -144,11 +144,16 @@ func TestSlurmSubmitStatusCancel(t *testing.T) {
 		{"NODE_FAIL", "1:0", protocol.WorkFailed, 1, "node fail"},
 		{"CANCELLED", "0:0", protocol.WorkCancelled, -1, ""},
 	} {
-		c := &cannedSlurm{t: t, answers: map[string]string{"scontrol": scontrol(tc.state, tc.exit)}}
+		// For a cancelled job the accounting record is asked who did it.
+		c := &cannedSlurm{t: t, answers: map[string]string{"scontrol": scontrol(tc.state, tc.exit),
+			"sacct": fmt.Sprintf("CANCELLED by %d\n", os.Getuid())}}
 		st, err := c.backend().Status("4242")
 		if err != nil || st.State != tc.want || st.Detail != tc.detail {
 			t.Errorf("%s %s: %+v %v", tc.state, tc.exit, st, err)
 			continue
+		}
+		if by := map[bool]string{true: protocol.ByOwner}[tc.want == protocol.WorkCancelled]; st.CancelledBy != by {
+			t.Errorf("%s: cancelled by %q, want %q", tc.state, st.CancelledBy, by)
 		}
 		if tc.code >= 0 && (st.Exit == nil || st.Exit.Code != tc.code) {
 			t.Errorf("%s %s: exit %+v, want %d", tc.state, tc.exit, st.Exit, tc.code)
@@ -342,8 +347,14 @@ func TestBackendForManager(t *testing.T) {
 	if _, err := BackendFor("pbs", Resolved{}); err == nil {
 		t.Error("an unknown scheduler has no backend")
 	}
-	// Allocations are built for Flux only; the others must say so, not pretend.
-	for _, be := range []Backend{Slurm{}, Kubernetes{}} {
+	// Flux and Slurm hold allocations. Kubernetes does not: there the nodes
+	// are made by the provisioner, and it must say so, not pretend.
+	for _, be := range []Backend{Flux{}, Slurm{}} {
+		if _, ok := be.(Allocator); !ok {
+			t.Errorf("%s is expected to make allocations", be.Name())
+		}
+	}
+	for _, be := range []Backend{Kubernetes{}} {
 		if _, ok := be.(Allocator); ok {
 			t.Errorf("%s is not expected to make allocations yet; update the docs and this test together", be.Name())
 		}

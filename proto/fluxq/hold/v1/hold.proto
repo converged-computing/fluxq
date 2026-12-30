@@ -1,0 +1,135 @@
+// The hold: where submitted jobs wait until something decides they may go to
+// a site. The control plane keeps the jobs and knows the sites; each pass it
+// puts the question to a Hold and acts on the answer. First come first
+// served, a rule on bids, a fair share, an agent that reasons about each job,
+// or one cluster asking its peers who can take work are all the same
+// question: given these jobs and what these sites offer, which jobs go now,
+// where, and for what charge.
+//
+// A Hold is stateless between calls. Everything it needs is in the request,
+// so one can be written in any language and served over gRPC, or called in
+// process (pkg/hold).
+//
+//   make proto     # regenerate Go (pkg/hold/holdv1) and Python (client/py)
+syntax = "proto3";
+
+package fluxq.hold.v1;
+
+import "google/protobuf/struct.proto";
+import "google/protobuf/timestamp.proto";
+
+option go_package = "github.com/converged-computing/fluxq/pkg/hold/holdv1;holdv1";
+
+service Hold {
+  // Decide which held jobs are released. It must not block on anything but
+  // its own work: the control plane's scheduling pass waits for the answer,
+  // and when none comes every job stays held.
+  rpc Decide(DecideRequest) returns (DecideResponse);
+}
+
+message DecideRequest {
+  google.protobuf.Timestamp now = 1;
+  // Every job waiting, oldest first.
+  repeated Held held = 2;
+  // What sites offer the held jobs: one for each job and site that could run
+  // it and may be sent it now. A job with no offer can go nowhere this pass.
+  // Empty when the Hold said it does not need them.
+  repeated Offer offers = 3;
+  // What each user with a held job may still spend. A user not listed has no
+  // limit.
+  repeated Account accounts = 4;
+}
+
+// Held is one waiting job, as far as deciding on it needs.
+message Held {
+  string job = 1;
+  // Who submitted it: the key that signed it. Empty when it was not signed.
+  string user = 2;
+  google.protobuf.Timestamp submitted = 3;
+  int32 nodes = 4;
+  // How long the user says it runs, in seconds. Zero when they did not say.
+  int64 expected_run_s = 5;
+  Terms terms = 6;
+  // How many times a site has handed it back.
+  int32 attempts = 7;
+}
+
+// Terms are what the user said about the job, in the same named numbers
+// sites make offers in (Offer.metrics). Nothing here says what is done with
+// them: whether a limit orders jobs, a weight chooses a site, or neither is
+// read at all is the business of the Hold that decides.
+message Terms {
+  // The most of a metric the user accepts. limits["price"] = 40 is "I will
+  // pay at most 40 for this job"; limits["wait_s"] = 600 is "not if it waits
+  // more than ten minutes".
+  map<string, double> limits = 1;
+  // What one unit of a metric costs the user, in whatever single unit they
+  // count cost in. weights["price"] = 1 with weights["wait_s"] = 0.005 is a
+  // user who counts an hour of waiting as 18 of what sites price in. Only
+  // price: cheapest. Only wait_s: soonest.
+  map<string, double> weights = 2;
+  // Anything only one Hold understands, under that Hold's name.
+  map<string, google.protobuf.Struct> extras = 3;
+}
+
+// Offer is what one site says about one held job.
+message Offer {
+  string job = 1;
+  string site = 2;
+  // What the job would meet at the site, as named numbers. A metric that is
+  // absent is not known. The names every Hold may count on:
+  //
+  //   price   the site's posted price for the whole job: its price for a
+  //           node for an hour, times the job's nodes and hours (a job with
+  //           no run time is priced as one hour). Absent: it states no price.
+  //   wait_s  seconds a job of this size submitted now is expected to wait
+  //           before it starts, as the site worked out from its own queue
+  //           and the control plane corrected by how that has held up.
+  //
+  // A site or the control plane may add others.
+  map<string, double> metrics = 3;
+  // The site has the room to start the job now, as far as is known.
+  bool free_now = 4;
+  // Nodes the site has free. Jobs sent to it in one pass share them.
+  int32 free_nodes = 5;
+  // The control plane allocates this site's nodes itself, so free_now and
+  // free_nodes are exact. Otherwise the site's own scheduler has the last
+  // word and they are what it last reported.
+  bool owned = 6;
+}
+
+message Account {
+  string user = 1;
+  double remaining = 2;
+}
+
+message DecideResponse {
+  // The jobs that may go, in the order to place them.
+  repeated Release releases = 1;
+  // The jobs that stay, each with the reason. A held job named in neither
+  // list stays, with no reason given.
+  repeated Kept kept = 2;
+  // When a release cannot be placed, the ones after it are not tried either
+  // (strict first come, first served).
+  bool in_order = 3;
+}
+
+message Release {
+  string job = 1;
+  // The sites it may be placed on. Empty: any that offered, and the control
+  // plane chooses as it would have.
+  repeated string sites = 2;
+  // What the user is charged when it is placed. It is taken from their
+  // account then, and given back if a site hands the job back.
+  double charge = 3;
+  // Why, for the job's record.
+  string reason = 4;
+  // The other jobs it competed with for the same room, winners and losers.
+  // Empty when there was room for everything that wanted it.
+  repeated string contested_with = 5;
+}
+
+message Kept {
+  string job = 1;
+  string reason = 2;
+}

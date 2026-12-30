@@ -4,7 +4,20 @@ import (
 	"github.com/converged-computing/fluxq/pkg/graph"
 	"github.com/converged-computing/fluxq/pkg/jobspec"
 	"github.com/converged-computing/fluxq/pkg/manager"
+	"github.com/converged-computing/fluxq/pkg/matcher"
 )
+
+// allocationsAt is the fleet clusters that are allocations an agent holds at
+// its site.
+func allocationsAt(m *manager.Manager, a Agent) []string {
+	var out []string
+	for _, cg := range m.Fleet.Clusters() {
+		if cg.Config[ConfigKey] == a.ID && cg.Config["site"] == a.Cluster && cg.ID != a.Cluster {
+			out = append(out, cg.ID)
+		}
+	}
+	return out
+}
 
 // Wire connects a link to a manager: agent clusters join and leave the fleet,
 // heartbeats replace their resource graph, and the manager dispatches to them
@@ -27,6 +40,24 @@ func Wire(l *Link, m *manager.Manager) {
 		SetSlice: func(a Agent, g *graph.JGF) error {
 			return m.RegisterSubsystem(a.Cluster, graph.ContainmentSubsystem, g, !a.Owned)
 		},
+		// What a site says of itself (software, network, ...) holds for the
+		// allocations it has too: they are the same machines.
+		SetSubsystem: func(a Agent, name string, g *graph.JGF) error {
+			if err := m.RegisterSubsystem(a.Cluster, name, g, true); err != nil {
+				return err
+			}
+			for _, cluster := range allocationsAt(m, a) {
+				if err := m.RegisterSubsystem(cluster, name, g, true); err != nil {
+					return err
+				}
+			}
+			return nil
+		},
+		DropSubsystem: func(a Agent, name string) {
+			for _, cluster := range append(allocationsAt(m, a), a.Cluster) {
+				_ = m.UnregisterSubsystem(cluster, name)
+			}
+		},
 	}
 	// An allocation the agent holds is a cluster of its own, and ours: it
 	// reserves (the default), so the matcher allocates from it exactly and
@@ -41,12 +72,45 @@ func Wire(l *Link, m *manager.Manager) {
 				return err
 			}
 		}
-		return m.RegisterSubsystem(cluster, graph.ContainmentSubsystem, g, false)
+		if err := m.RegisterSubsystem(cluster, graph.ContainmentSubsystem, g, false); err != nil {
+			return err
+		}
+		if site, ok := m.Fleet.Get(a.Cluster); ok {
+			for name, sg := range site.Subsystems {
+				if name != graph.ContainmentSubsystem && sg != nil && site.IsDescriptive(name) {
+					if err := m.RegisterSubsystem(cluster, name, sg, true); err != nil {
+						return err
+					}
+				}
+			}
+		}
+		return nil
 	}
 	m.AgentDriver = &Driver{Link: l}
 	m.Placeable = l.Placeable
 	m.Wait = func(cluster string, js jobspec.Jobspec) (int, bool) {
-		return l.Wait(cluster, js.Nodes())
+		return l.WaitAsk(cluster, AskOf(js))
+	}
+	m.QueueWaits = func(cluster string, js jobspec.Jobspec) []matcher.QueueWait {
+		return l.QueueWaits(cluster, AskOf(js))
+	}
+	m.Price = l.Price
+	m.Trust = func(cluster string, js jobspec.Jobspec) (float64, *int, bool) {
+		s, ok := l.StandingAsk(cluster, AskOf(js))
+		return s.Trust, s.ExpectedWaitS, ok
+	}
+	m.Cap = l.Cap
+	m.Learn = func(cluster string, js jobspec.Jobspec, ahead int) (manager.Seen, bool) {
+		v, ok := l.LearnedAhead(cluster, AskOf(js), ahead)
+		if !ok {
+			return manager.Seen{}, false
+		}
+		out := manager.Seen{LearnedS: v.WaitS, Known: v.Known, Spread: v.Spread, SeenJobs: v.Seen,
+			Out: v.Out, OutNodes: v.OutNodes, OpenS: v.OpenS}
+		if s, ok := l.StandingAsk(cluster, AskOf(js)); ok {
+			out.PenaltyS = s.PenaltyS
+		}
+		return out, true
 	}
 	m.CanRun = func(cluster string, js jobspec.Jobspec) (bool, string) {
 		return l.CanRun(cluster, js.Duration())

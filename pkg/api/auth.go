@@ -2,6 +2,7 @@ package api
 
 import (
 	"bytes"
+	"compress/gzip"
 	"crypto/ed25519"
 	"encoding/json"
 	"errors"
@@ -44,6 +45,9 @@ func NewAuth(owners ...ed25519.PublicKey) *Auth {
 // maxBody bounds a request from a caller whose key is already known. A
 // resource graph is the largest thing sent.
 const maxBody = 64 << 20
+
+// maxPlain bounds what a compressed body from a known agent may open to.
+const maxPlain = 256 << 20
 
 // maxRegisterBody bounds the one request that arrives before its sender is
 // known: an agent registering. It carries a token and a key, nothing large.
@@ -226,6 +230,111 @@ func (s *Server) registerAgent(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, resp)
 }
 
+// joinAgent is a site asking to join with a key it made and no token. Like
+// registration it is signed by the key it names, and anyone can send one, so
+// it gives nothing by itself: the answer is "waiting" (202) until the owner
+// approves, and then what a registration would have answered (201).
+func (s *Server) joinAgent(w http.ResponseWriter, r *http.Request) {
+	body, ok := readBody(w, r, maxRegisterBody)
+	if !ok {
+		return
+	}
+	var req protocol.JoinRequest
+	if err := json.Unmarshal(body, &req); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	pub, err := identity.ParsePublic(req.PublicKey)
+	if err != nil {
+		http.Error(w, "public_key: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	// Before the signature, whose nonce is remembered: with the waiting list
+	// full, a key nobody has heard of gets nothing remembered about it.
+	if !s.Link.JoinKnown(pub) {
+		http.Error(w, agentlink.ErrJoinsFull.Error(), http.StatusTooManyRequests)
+		return
+	}
+	if _, err := s.Auth.Verifier.Verify(r, body, func(id string) (ed25519.PublicKey, bool) {
+		return pub, id == identity.KeyID(pub)
+	}); err != nil {
+		http.Error(w, "a request to join must be signed by the key it names", http.StatusUnauthorized)
+		return
+	}
+	resp, admitted, err := s.Link.Ask(req, pub)
+	if err == nil && !admitted && s.JoinOpen {
+		// Open joining: a site that asks is let in. It is told the owner's
+		// key, which is the one whose signed jobs it will run.
+		var by, byKey string
+		for id, k := range s.Auth.Owners {
+			if by == "" || id < by {
+				by, byKey = id, identity.EncodePublic(k)
+			}
+		}
+		if _, _, err = s.Link.Expect(req.Cluster, by, byKey); err == nil {
+			resp, admitted, err = s.Link.Ask(req, pub)
+		}
+	}
+	switch {
+	case errors.Is(err, agentlink.ErrJoinsFull):
+		http.Error(w, err.Error(), http.StatusTooManyRequests)
+	case err != nil:
+		http.Error(w, err.Error(), http.StatusConflict)
+	case !admitted:
+		w.WriteHeader(http.StatusAccepted)
+		writeJSON(w, map[string]string{"state": "waiting", "key": identity.KeyID(pub)})
+	default:
+		w.WriteHeader(http.StatusCreated)
+		writeJSON(w, resp)
+	}
+}
+
+func (s *Server) joins(w http.ResponseWriter, r *http.Request) { writeJSON(w, s.Link.Joins()) }
+
+func (s *Server) approveJoin(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Key string `json:"key"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&req)
+	by := principal(r)
+	var byKey string
+	if pub, ok := s.Auth.Owners[by]; ok {
+		byKey = identity.EncodePublic(pub)
+	}
+	a, err := s.Link.Approve(r.PathValue("cluster"), req.Key, by, byKey)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusConflict)
+		return
+	}
+	writeJSON(w, map[string]string{"agent": a.ID, "cluster": a.Cluster, "manager": a.Manager, "by": by})
+}
+
+func (s *Server) expectJoin(w http.ResponseWriter, r *http.Request) {
+	by := principal(r)
+	var byKey string
+	if pub, ok := s.Auth.Owners[by]; ok {
+		byKey = identity.EncodePublic(pub)
+	}
+	a, admitted, err := s.Link.Expect(r.PathValue("cluster"), by, byKey)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusConflict)
+		return
+	}
+	out := map[string]string{"cluster": r.PathValue("cluster"), "by": by, "state": "expected"}
+	if admitted {
+		out["state"], out["agent"], out["manager"] = "admitted", a.ID, a.Manager
+	}
+	writeJSON(w, out)
+}
+
+func (s *Server) denyJoin(w http.ResponseWriter, r *http.Request) {
+	if err := s.Link.Deny(r.PathValue("cluster"), principal(r)); err != nil {
+		http.Error(w, err.Error(), http.StatusNotFound)
+		return
+	}
+	writeJSON(w, map[string]string{"denied": r.PathValue("cluster")})
+}
+
 // syncAgent is the pull endpoint. Only the agent named in the path, signing
 // with the key it registered, gets in.
 func (s *Server) syncAgent(w http.ResponseWriter, r *http.Request) {
@@ -252,6 +361,21 @@ func (s *Server) syncAgent(w http.ResponseWriter, r *http.Request) {
 	if _, err := s.Auth.Verifier.Verify(r, body, lookup); err != nil {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
+	}
+	// An agent compresses a large batch (a big site's resource graph). It is
+	// opened only now, after the signature said who sent it, and only so far.
+	if r.Header.Get("Content-Encoding") == "gzip" {
+		zr, err := gzip.NewReader(bytes.NewReader(body))
+		if err != nil {
+			http.Error(w, "bad gzip body", http.StatusBadRequest)
+			return
+		}
+		plain, err := io.ReadAll(io.LimitReader(zr, maxPlain+1))
+		if err != nil || len(plain) > maxPlain {
+			http.Error(w, "request body too large or unreadable", http.StatusRequestEntityTooLarge)
+			return
+		}
+		body = plain
 	}
 	var in protocol.Batch
 	if err := json.Unmarshal(body, &in); err != nil {
@@ -294,6 +418,10 @@ type AgentInfo struct {
 	Placeable  bool                 `json:"placeable"`
 	Why        string               `json:"why,omitempty"`
 	ETABuckets []protocol.ETABucket `json:"eta_buckets,omitempty"`
+	// Standing is our record of the site: how often it started what it
+	// took, and how its wait estimates have turned out. Absent for a revoked
+	// agent and when no record is kept.
+	Standing *agentlink.Standing `json:"standing,omitempty"`
 	// Allocations the agent holds at its site. An active one is in the fleet
 	// as the cluster "<cluster>.<alloc>".
 	Allocations []protocol.Owned `json:"allocations,omitempty"`
@@ -312,6 +440,10 @@ func (s *Server) agents(w http.ResponseWriter, r *http.Request) {
 			info.Why = "revoked"
 		} else {
 			info.Placeable, info.Why = s.Link.Placeable(a.Cluster)
+			if st, ok := s.Link.Standing(a.Cluster, 0); ok {
+				st.ExpectedWaitS = nil // that is for a job of a given size
+				info.Standing = &st
+			}
 		}
 		out = append(out, info)
 	}

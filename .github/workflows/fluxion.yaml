@@ -165,3 +165,22 @@ jobs:
       # cluster. FLUXQ_REQUIRE_KUBERNETES makes a skipped test a failure.
       - name: make kubernetes-test
         run: make kubernetes-test
+
+  slurm:
+    name: site agent on Slurm (one node)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      # A real Slurm, the distribution's own packages, one node: slurmctld
+      # and slurmd on the runner, no accounting. Small, but nothing stands in
+      # for it: sbatch, srun, scontrol and squeue are the real commands.
+      - name: start Slurm
+        run: bash test/slurm-up.sh
+      # Backend and allocation tests, then the real binary end to end: a site
+      # enrolled without naming its scheduler, a job through the queue, an
+      # allocation, a job inside it. FLUXQ_REQUIRE_SLURM makes a skip a failure.
+      - name: make slurm-test
+        run: make slurm-test

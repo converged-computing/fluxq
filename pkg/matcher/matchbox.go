@@ -195,21 +195,20 @@ func (m *MatchboxFeasibility) Evaluate(js jobspec.Jobspec) []Candidate {
 			fitting[m.owner[i]] += m.nodes[i]
 		}
 	}
+	// The subsystem graphs of every cluster are asked at the same time
+	// (together.go).
+	subs := required(js)
+	clusters := make([]graph.ClusterGraph, len(m.order))
+	for i, id := range m.order {
+		clusters[i] = m.clusters[id]
+	}
+	run := newTogether()
+	ok := satisfyAll(run, clusters, js, subs)
+	run.Wait()
 	out := make([]Candidate, 0, len(m.order))
-	for _, id := range m.order {
-		cg := m.clusters[id]
+	for i, id := range m.order {
 		c := Candidate{Cluster: id}
-		subsOK := true
-		for sub, section := range js.Requires {
-			if SubsystemSatisfies(cg, sub, section) {
-				c.Matched = append(c.Matched, sub)
-			} else {
-				c.Missing = append(c.Missing, sub)
-				subsOK = false
-			}
-		}
-		sort.Strings(c.Matched)
-		sort.Strings(c.Missing)
+		subsOK := gate(&c, subs, ok[i])
 		structOK := fitting[id] >= js.Nodes()
 		if !structOK {
 			c.Missing = append(c.Missing, graph.ContainmentSubsystem)

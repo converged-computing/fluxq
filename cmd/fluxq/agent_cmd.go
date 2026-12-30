@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"os"
@@ -31,9 +32,11 @@ import (
 	"text/tabwriter"
 	"time"
 
+	"github.com/converged-computing/fluxq/pkg/agentlink"
 	"github.com/converged-computing/fluxq/pkg/api"
 	"github.com/converged-computing/fluxq/pkg/identity"
 	"github.com/converged-computing/fluxq/pkg/protocol"
+	"github.com/converged-computing/fluxq/pkg/provisioner"
 	"github.com/converged-computing/fluxq/pkg/siteagent"
 )
 
@@ -103,15 +106,19 @@ func runEnroll(args []string) error {
 	fs := flag.NewFlagSet("enroll", flag.ExitOnError)
 	server := serverFlag(fs)
 	cluster := fs.String("cluster", "", "name the site will have in the fleet")
-	manager := fs.String("manager", "flux", "the site's scheduler, which its agent will drive: flux | slurm | kubernetes (slurm is not yet tested on a real cluster)")
+	manager := fs.String("manager", protocol.ManagerAuto, "the site's scheduler, which its agent will drive: auto (the agent finds Flux or Slurm itself when it starts) | flux | slurm | kubernetes")
 	allocations := fs.Bool("allocations", false, "let the agent add allocations the user makes at the site (`fluxq agent alloc`) as owned clusters, used ahead of the shared queue")
 	owned := fs.Bool("owned", false, "the resources are an allocation you hold (allocate from them) rather than a shared queue (submit and wait)")
 	ttl := fs.Duration("ttl", 15*time.Minute, "how long the token can be used")
+	prov := fs.Bool("provisioner", false, "enroll a provisioner: an agent that creates the instances each job runs on (its site policy's provision section says which, and its provisioner.json names the program that does it)")
 	_ = fs.Parse(args)
-	if *cluster == "" {
-		return fmt.Errorf("usage: fluxq enroll --cluster NAME [--manager flux|slurm|kubernetes] [--owned] [--allocations] [--ttl 15m]")
+	if *prov {
+		*manager = provisionerManager
 	}
-	known := false
+	if *cluster == "" {
+		return fmt.Errorf("usage: fluxq enroll --cluster NAME [--manager auto|flux|slurm|kubernetes] [--owned] [--allocations] [--provisioner] [--ttl 15m]")
+	}
+	known := *prov || *manager == protocol.ManagerAuto
 	for _, m := range siteagent.Managers {
 		known = known || m == *manager
 	}
@@ -121,6 +128,9 @@ func runEnroll(args []string) error {
 	req := map[string]any{"cluster": *cluster, "manager": *manager, "owned": *owned, "ttl_s": int(ttl.Seconds())}
 	if *allocations {
 		req["scopes"] = []string{protocol.ScopeReport, protocol.ScopeAcceptWork, protocol.ScopeAllocate}
+	}
+	if *prov {
+		req["scopes"] = []string{protocol.ScopeReport, protocol.ScopeAcceptWork, protocol.ScopeProvision}
 	}
 	out, _, err := httpDo("POST", *server+"/v1/agents/enroll", req)
 	if err != nil {
@@ -134,8 +144,8 @@ func runEnroll(args []string) error {
 		resp.ExpiresAt.Local().Format(time.Kitchen), resp.Token)
 	fmt.Println("on the site, run:")
 	fmt.Println("  export FLUXQ_ENROLL_TOKEN='<token>'    # the environment, not --token: other users can read a command line")
-	fmt.Printf("  fluxq agent init --dir ~/.fluxq-agent --cluster %s --principal <your public key>\n", resp.Cluster)
-	fmt.Println("  fluxq agent run  --dir ~/.fluxq-agent")
+	fmt.Printf("  fluxq agent init --cluster %s --principal <your public key>\n", resp.Cluster)
+	fmt.Println("  fluxq agent run  --cluster " + resp.Cluster)
 	return nil
 }
 
@@ -152,7 +162,7 @@ func runAgents(args []string) error {
 		return err
 	}
 	tw := tabwriter.NewWriter(os.Stdout, 0, 2, 2, ' ', 0)
-	fmt.Fprintln(tw, "AGENT\tCLUSTER\tMANAGER\tKIND\tKEY\tLAST SEEN\tSTATUS")
+	fmt.Fprintln(tw, "AGENT\tCLUSTER\tMANAGER\tKIND\tKEY\tLAST SEEN\tTRUST\tSTATUS")
 	for _, a := range infos {
 		kind := "shared"
 		if a.Owned {
@@ -162,8 +172,14 @@ func runAgents(args []string) error {
 		if !a.Placeable {
 			status = a.Why
 		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s ago\t%s\n", a.ID, a.Cluster, a.Manager, kind, a.Key,
-			time.Since(a.LastSeen).Round(time.Second), status)
+		// TRUST is the chance a job sent to the site now starts there, with
+		// the counts behind it and what its wait estimates are multiplied by.
+		trust := "-"
+		if s := a.Standing; s != nil {
+			trust = fmt.Sprintf("%.2f (started %d of its last %d; waits x%.2f)", s.Trust, s.Kept, s.Kept+s.Broken, s.WaitFactor)
+		}
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s ago\t%s\t%s\n", a.ID, a.Cluster, a.Manager, kind, a.Key,
+			time.Since(a.LastSeen).Round(time.Second), trust, status)
 		// An allocation the agent holds is listed under it, as the cluster
 		// it is in the fleet.
 		for _, al := range a.Allocations {
@@ -176,56 +192,271 @@ func runAgents(args []string) error {
 			} else {
 				status = "waiting for the site to start it"
 			}
-			fmt.Fprintf(tw, "  └ %s\t%s\t%s\t%s\t\t\t%s\n", al.Native, protocol.AllocCluster(a.Cluster, al.Alloc), a.Manager, "owned", status)
+			fmt.Fprintf(tw, "  └ %s\t%s\t%s\t%s\t\t\t\t%s\n", al.Native, protocol.AllocCluster(a.Cluster, al.Alloc), a.Manager, "owned", status)
 		}
 	}
-	return tw.Flush()
+	if err := tw.Flush(); err != nil {
+		return err
+	}
+	// Sites that asked to join and wait for the owner. An older control
+	// plane has no such list, which is not an error.
+	if out, _, err := httpDo("GET", *server+"/v1/agents/joins", nil); err == nil {
+		var joins []agentlink.Join
+		if json.Unmarshal(out, &joins) == nil && len(joins) > 0 {
+			fmt.Println("\nwaiting for your approval (compare KEY with what `agent init` printed at the site):")
+			tw := tabwriter.NewWriter(os.Stdout, 0, 2, 2, ' ', 0)
+			fmt.Fprintln(tw, "CLUSTER\tMANAGER\tKEY\tASKS FOR\tASKED\tTO ADMIT IT")
+			for _, j := range joins {
+				asks := "jobs"
+				if j.Allocations {
+					asks = "jobs, allocations"
+				}
+				if j.Provisioner {
+					asks = "jobs, creating instances to run them"
+				}
+				fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s ago\tfluxq agent approve --cluster %s\n", j.Cluster, j.Manager, j.Key, asks,
+					time.Since(j.AskedAt).Round(time.Second), j.Cluster)
+			}
+			return tw.Flush()
+		}
+	}
+	return nil
 }
 
 func runAgent(args []string) error {
 	if len(args) == 0 {
-		return fmt.Errorf("usage: fluxq agent init|run|pause|resume|alloc|allocs|release|revoke ...")
+		return fmt.Errorf("usage: fluxq agent init|expect|approve|deny|check|run|log|pause|resume|alloc|allocs|release|revoke ...")
 	}
 	switch args[0] {
 	case "init":
 		fs := flag.NewFlagSet("agent init", flag.ExitOnError)
-		dir := fs.String("dir", "", "agent directory (created, mode 0700)")
-		token := fs.String("token", os.Getenv("FLUXQ_ENROLL_TOKEN"), "enrollment token from `fluxq enroll`; prefer $FLUXQ_ENROLL_TOKEN, which other users on the machine cannot read from the process list")
-		cluster := fs.String("cluster", "", "the cluster name you enrolled; if given, the control plane's answer must match it")
-		principal := fs.String("principal", "", "public key (text or file) of the user whose signed jobs this agent will run")
+		dir := fs.String("dir", "", "the root under which each site's agent has its own directory, ROOT/NAME for --cluster NAME (created, mode 0700; default ~/.fluxq-agent)")
+		token := fs.String("token", os.Getenv("FLUXQ_ENROLL_TOKEN"), "enrollment token from `fluxq enroll`, for a site invited that way; prefer $FLUXQ_ENROLL_TOKEN, which other users on the machine cannot read from the process list. Without one the agent asks to join and waits for the owner to approve it")
+		cluster := fs.String("cluster", "", "the name to ask for (or, with a token, the name you enrolled, which the answer must match)")
+		principal := fs.String("principal", "", "public key (text or file) of the user whose signed jobs this agent will run. When asking to join it can be left out: the agent then trusts the owner who approves it")
+		server := fs.String("server", os.Getenv("FLUXQ_SERVER"), "the control plane's URL, when asking to join (default $FLUXQ_SERVER)")
+		pin := fs.String("pin", os.Getenv("FLUXQ_PIN"), "the control plane's TLS key pin, when asking to join (default $FLUXQ_PIN); it is public")
+		allocations := fs.Bool("allocations", false, "when asking to join: ask to add allocations made here (`fluxq agent alloc`) to the fleet")
+		wait := fs.Duration("wait", 30*time.Minute, "when asking to join: how long to wait for the owner's approval")
 		insecure := fs.Bool("allow-plain-http", false, "allow an http://localhost control plane (testing only)")
+		prov := fs.Bool("provisioner", false, "when asking to join: join as a provisioner, an agent that creates the instances each job runs on. --cloud names its settings")
+		cloudFile := fs.String("cloud", "", "with --provisioner: the provisioner's settings (a provisioner.json; see `fluxq agent init --help-cloud`), copied into the agent's directory with the template and offers file it names")
+		interactive := fs.Bool("interactive", false, "after joining, ask for the site policy's limits (nodes, time, jobs, queue, bank, output) and write them to policy.json; Enter keeps each default")
 		_ = fs.Parse(args[1:])
 		var missing []string
-		if *dir == "" {
-			missing = append(missing, "--dir")
+		if *principal == "" && *token != "" {
+			missing = append(missing, "--principal (an enrollment token is set, in $FLUXQ_ENROLL_TOKEN or --token, and a token needs it; unset the token to ask to join instead)")
 		}
 		if *token == "" {
-			missing = append(missing, "$FLUXQ_ENROLL_TOKEN (the token `fluxq enroll` printed; it must be exported in this shell)")
+			if *server == "" {
+				missing = append(missing, "$FLUXQ_SERVER (or --server)")
+			}
+			if *pin == "" && !*insecure {
+				missing = append(missing, "$FLUXQ_PIN (or --pin)")
+			}
+			if *cluster == "" {
+				missing = append(missing, "--cluster")
+			}
 		}
-		if *principal == "" {
-			missing = append(missing, "--principal")
+		if *prov && *token != "" {
+			return fmt.Errorf("agent init: --provisioner is for asking to join; an enrollment token already says what the agent is (`fluxq enroll --provisioner`)")
+		}
+		if (*cloudFile != "") != *prov && *token == "" {
+			return fmt.Errorf("agent init: --provisioner and --cloud FILE go together: a provisioner needs its cloud's settings, and only a provisioner has any")
+		}
+		var cloud *cloudSettings
+		if *cloudFile != "" {
+			// Read before anything is asked of the control plane: a file
+			// that cannot be used must not leave a half-made agent behind.
+			c, err := readCloudSettings(*cloudFile)
+			if err != nil {
+				return fmt.Errorf("agent init: --cloud: %w", err)
+			}
+			cloud = c
 		}
 		if len(missing) > 0 {
-			return fmt.Errorf("agent init: missing %s\nusage: FLUXQ_ENROLL_TOKEN=T fluxq agent init --dir D --principal PUBKEY [--cluster NAME]", strings.Join(missing, ", "))
+			return fmt.Errorf("agent init: missing %s\nusage: FLUXQ_SERVER=URL FLUXQ_PIN=PIN fluxq agent init --cluster NAME [--dir ROOT] [--allocations] [--principal PUBKEY] [--interactive]\n   or: FLUXQ_SERVER=URL FLUXQ_PIN=PIN fluxq agent init --cluster NAME --provisioner --cloud FILE [--interactive]\n   or: FLUXQ_ENROLL_TOKEN=T fluxq agent init --cluster NAME --principal PUBKEY [--dir ROOT]\n(the agent is kept in ROOT/NAME; ROOT is ~/.fluxq-agent unless --dir says otherwise)", strings.Join(missing, ", "))
 		}
-		cfg, err := siteagent.Init(siteagent.InitOptions{Dir: *dir, Token: *token, Principal: *principal, AllowPlainHTTP: *insecure, Cluster: *cluster})
+		// With no --dir the agent's directory is named for the site:
+		// ~/.fluxq-agent/NAME. Home is often one mount across a centre's
+		// clusters, and each site's agent needs its own.
+		if d, err := newAgentDir(*dir, *cluster); err != nil {
+			return fmt.Errorf("agent init: %w", err)
+		} else {
+			*dir = d
+		}
+		opt := siteagent.InitOptions{Dir: *dir, Token: *token, Principal: *principal, AllowPlainHTTP: *insecure, Cluster: *cluster}
+		if *token == "" {
+			opt.Server, opt.Pin, opt.Allocations, opt.Wait, opt.Provisioner = *server, *pin, *allocations, *wait, *prov
+			opt.Asked = func(key string) {
+				fmt.Printf("asked %s to join as %q. This agent's key: %s\n", *server, *cluster, key)
+				// The owner's key is here ($FLUXQ_KEY), so this is the owner
+				// asking: approve it with that key, tied to the key just made.
+				if priv, id, _ := userKey(); priv != nil {
+					if _, _, err := httpDo("POST", strings.TrimRight(*server, "/")+"/v1/agents/joins/"+*cluster+"/approve", map[string]string{"key": key}); err == nil {
+						fmt.Printf("approved it with your key %s, which is on this machine\n", id)
+						return
+					} else {
+						fmt.Printf("could not approve it with the key here (%s): %v\n", id, err)
+					}
+				}
+				fmt.Println("waiting for the owner to approve it, from where their key is:")
+				fmt.Printf("  fluxq agents                          # shows this request and that key\n")
+				fmt.Printf("  fluxq agent approve --cluster %s\n", *cluster)
+			}
+		}
+		var trusts string
+		opt.Trusted = func(key string) { trusts = key }
+		cfg, err := siteagent.Init(opt)
 		if err != nil {
 			return err
 		}
+		if *principal == "" {
+			fmt.Printf("let in. This agent runs only jobs signed by the owner's key, %s (yours: `fluxq agents` on your machine signs with it)\n", trusts)
+		}
 		fmt.Printf("enrolled as %s for cluster %q at %s\n", cfg.Agent, cfg.Cluster, cfg.URL)
-		fmt.Printf("site policy: %s   <- review the limits before running\n", siteagent.PolicyPath(*dir))
+		path := siteagent.PolicyPath(*dir)
+		var offers []provisioner.Offer
+		if cloud != nil {
+			if err := cloud.install(*dir); err != nil {
+				return fmt.Errorf("joined, but the cloud's settings could not be put in %s: %w", *dir, err)
+			}
+			offers = cloud.file.Offers
+			fmt.Printf("cloud settings: %s\n", provisionerPath(*dir))
+		}
+		if *interactive {
+			policy, _, err := siteagent.LoadPolicy(path)
+			if err != nil {
+				return err
+			}
+			askPolicy(os.Stdin, os.Stdout, &policy, offers)
+			if err := siteagent.SavePolicy(path, policy); err != nil {
+				return err
+			}
+			fmt.Printf("site policy written: %s\n", path)
+			return nil
+		}
+		fmt.Printf("site policy: %s   <- review the limits before running (or answer for them: --interactive)\n", path)
+		if cloud != nil {
+			fmt.Println("it has no provision section yet, so this agent may create nothing: --interactive asks for one")
+		}
 		return nil
+	case "expect":
+		// The owner's approval given ahead: the named sites join by
+		// themselves when their `agent init` asks.
+		fs := flag.NewFlagSet("agent expect", flag.ExitOnError)
+		server := serverFlag(fs)
+		_ = fs.Parse(args[1:])
+		if fs.NArg() == 0 {
+			return fmt.Errorf("usage: fluxq agent expect NAME [NAME ...]")
+		}
+		for _, name := range fs.Args() {
+			out, _, err := httpDo("POST", *server+"/v1/agents/joins/"+name+"/expect", map[string]string{})
+			if err != nil {
+				return fmt.Errorf("%s: %w", name, err)
+			}
+			var got map[string]string
+			_ = json.Unmarshal(out, &got)
+			if got["state"] == "admitted" {
+				fmt.Printf("%s: an agent was already waiting; admitted %s (%s) with your key %s\n", name, got["agent"], got["manager"], got["by"])
+			} else {
+				fmt.Printf("%s: expected. The next agent to ask for this name within a day joins without your answer, trusting your key %s\n", name, got["by"])
+			}
+		}
+		return nil
+	case "approve", "deny":
+		// The owner's answer to a site that asked to join.
+		fs := flag.NewFlagSet("agent "+args[0], flag.ExitOnError)
+		server := serverFlag(fs)
+		cluster := fs.String("cluster", "", "the name the waiting agent asked for")
+		key := fs.String("key", "", "approve only if the waiting agent's key is this one (as `fluxq agent init` printed it)")
+		_ = fs.Parse(args[1:])
+		if *cluster == "" {
+			return fmt.Errorf("usage: fluxq agent %s --cluster NAME", args[0])
+		}
+		out, _, err := httpDo("POST", *server+"/v1/agents/joins/"+*cluster+"/"+args[0], map[string]string{"key": *key})
+		if err != nil {
+			return err
+		}
+		var got map[string]string
+		_ = json.Unmarshal(out, &got)
+		if args[0] == "deny" {
+			fmt.Printf("denied: nothing is waiting as %q now\n", *cluster)
+			return nil
+		}
+		fmt.Printf("approved %s as cluster %q (%s) with your key %s; its `agent init` finishes within a few seconds and names that key\n", got["agent"], got["cluster"], got["manager"], got["by"])
+		return nil
+	case "log":
+		fs := flag.NewFlagSet("agent log", flag.ExitOnError)
+		dir := fs.String("dir", "", "the root under which each site's agent has its own directory, ROOT/NAME (default ~/.fluxq-agent)")
+		cluster := fs.String("cluster", os.Getenv("FLUXQ_CLUSTER"), "which site's agent, the one in ROOT/NAME (default $FLUXQ_CLUSTER, or the agent that joined from a machine like this one)")
+		n := fs.Int("n", 40, "how many of the last lines to print")
+		_ = fs.Parse(args[1:])
+		if d, err := agentDir(*dir, *cluster); err != nil {
+			return fmt.Errorf("agent %s: %w", args[0], err)
+		} else {
+			*dir = d
+		}
+		lines, err := siteagent.LogTail(*dir, *n)
+		if err != nil {
+			return fmt.Errorf("no log yet (%w); `fluxq agent run` writes it", err)
+		}
+		for _, l := range lines {
+			fmt.Println(l)
+		}
+		return nil
+	case "check":
+		fs := flag.NewFlagSet("agent check", flag.ExitOnError)
+		dir := fs.String("dir", "", "the root that holds the provisioner's agent directory, ROOT/NAME (default ~/.fluxq-agent)")
+		cluster := fs.String("cluster", os.Getenv("FLUXQ_CLUSTER"), "which site's agent, the one in ROOT/NAME (default $FLUXQ_CLUSTER, or the agent that joined from a machine like this one)")
+		_ = fs.Parse(args[1:])
+		if d, err := agentDir(*dir, *cluster); err != nil {
+			return fmt.Errorf("agent %s: %w", args[0], err)
+		} else {
+			*dir = d
+		}
+		return provisionerCheck(*dir)
+	case "giveback":
+		fs := flag.NewFlagSet("agent giveback", flag.ExitOnError)
+		dir := fs.String("dir", "", "the root that holds the provisioner's agent directory, ROOT/NAME (default ~/.fluxq-agent)")
+		cluster := fs.String("cluster", os.Getenv("FLUXQ_CLUSTER"), "which site's agent, the one in ROOT/NAME (default $FLUXQ_CLUSTER, or the agent that joined from a machine like this one)")
+		_ = fs.Parse(args[1:])
+		if d, err := agentDir(*dir, *cluster); err != nil {
+			return fmt.Errorf("agent %s: %w", args[0], err)
+		} else {
+			*dir = d
+		}
+		b, _, err := provisionerBackend(*dir, "", -1)
+		if err != nil {
+			return err
+		}
+		ids, err := b.GiveBack()
+		for _, id := range ids {
+			fmt.Printf("%s: cancelled, its fleet given back\n", id)
+		}
+		if len(ids) == 0 {
+			fmt.Println("no job here holds a fleet")
+		}
+		return err
 	case "run":
 		fs := flag.NewFlagSet("agent run", flag.ExitOnError)
-		dir := fs.String("dir", "", "agent directory")
+		dir := fs.String("dir", "", "the root under which each site's agent has its own directory, ROOT/NAME (default ~/.fluxq-agent)")
+		cluster := fs.String("cluster", os.Getenv("FLUXQ_CLUSTER"), "which site's agent, the one in ROOT/NAME (default $FLUXQ_CLUSTER, or the agent that joined from a machine like this one)")
 		once := fs.Bool("once", false, "do one pull and exit")
 		longPoll := fs.Bool("long-poll", false, "let the control plane hold each pull open (up to one interval) so offers arrive at once; default is a plain pull per interval")
 		config := fs.String("config", "", "options file (default: agent.yaml in the agent directory, which `agent init` writes with every option explained)")
 		waitEst := fs.String("wait", "", "how the site estimates a new job's wait: fcfs | windowed (overrides the options file)")
 		declineOver := fs.Duration("decline-over-wait", 0, "turn away work that would wait in the shared queue longer than this; 0 takes all that policy allows (overrides the options file)")
+		returnAfter := fs.Duration("return-after", 0, "hand back work that has not started after this long in the shared queue, to be placed elsewhere; 0 leaves it queued (overrides the options file)")
+		price := fs.Float64("price", -1, "what one node here costs you for an hour, told to the control plane; -1 says nothing (overrides the options file)")
+		anyHost := fs.Bool("any-host", false, "run even though this machine does not look like the cluster the agent joined from (see the error it gives)")
+		strategy := fs.String("strategy", "", "a provisioner's order of fleets: cheapest | most-instances | fewest-instances | fastest | weighted (overrides provisioner.json)")
+		perHour := fs.Float64("per-hour", -1, "a provisioner's price on an hour of the job's time, for --strategy weighted; 0 orders by the dollars of a run (overrides provisioner.json)")
 		_ = fs.Parse(args[1:])
-		if *dir == "" {
-			return fmt.Errorf("usage: fluxq agent run --dir D [--once] [--config FILE] [--long-poll] [--wait fcfs|windowed] [--decline-over-wait 30m]")
+		if d, err := agentDir(*dir, *cluster); err != nil {
+			return fmt.Errorf("agent %s: %w", args[0], err)
+		} else {
+			*dir = d
 		}
 		path := *config
 		if path == "" {
@@ -247,27 +478,79 @@ func runAgent(args []string) error {
 			case "decline-over-wait":
 				text := declineOver.String()
 				opt.DeclineOverWait = &text
+			case "return-after":
+				text := returnAfter.String()
+				opt.ReturnAfter = &text
+			case "price":
+				opt.PricePerNodeHour = price
 			}
 		})
 		resolved, err := opt.Resolve()
 		if err != nil {
 			return err
 		}
+		hostNote := ""
+		if !*anyHost {
+			if hostNote, err = siteagent.CheckHost(*dir); err != nil {
+				return fmt.Errorf("agent run: %w", err)
+			}
+		}
 		cfg, err := siteagent.ReadConfig(*dir)
 		if err != nil {
 			return err
 		}
-		backend, err := siteagent.BackendFor(cfg.Manager, resolved)
+		var backend siteagent.Backend
+		chooses := ""
+		if cfg.Manager == provisionerManager {
+			backend, chooses, err = provisionerBackend(*dir, *strategy, *perHour)
+		} else {
+			backend, err = siteagent.BackendFor(cfg.Manager, resolved)
+		}
 		if err != nil {
 			return err
 		}
-		logger := log.New(os.Stdout, "agent ", log.Ltime)
+		// One agent a directory: a second would have both dropped as repeats.
+		unlock, lockWarn, err := siteagent.Lock(*dir)
+		if err != nil {
+			return fmt.Errorf("agent run: %w", err)
+		}
+		defer unlock()
+		// The agent keeps its own log in its directory, and also prints it,
+		// so it can be read later however the agent was started.
+		var sink io.Writer = os.Stdout
+		if lf, err := siteagent.OpenLog(*dir); err != nil {
+			fmt.Fprintf(os.Stderr, "warning: no log file (%v); logging to the terminal only\n", err)
+		} else {
+			defer lf.Close()
+			sink = io.MultiWriter(os.Stdout, lf)
+		}
+		logger := log.New(sink, "agent ", log.Ldate|log.Ltime)
+		// The machine is named: on a cluster with several login nodes the
+		// log, in a shared home, is how the one running the agent is found.
+		on, _ := os.Hostname()
+		logger.Printf("started on %s (pid %d, fluxq %s); log: %s", on, os.Getpid(), siteagent.Version, siteagent.LogPath(*dir))
+		if hostNote != "" {
+			logger.Print(hostNote)
+		}
+		if lockWarn != "" {
+			logger.Print("warning: " + lockWarn)
+		}
+		if chooses != "" {
+			logger.Printf("provisioner: fleets ordered %s", chooses)
+		}
 		a, err := siteagent.Open(*dir, backend, logger)
 		if err != nil {
 			return err
 		}
 		if err := resolved.Apply(a); err != nil {
 			return err
+		}
+		if pb, ok := backend.(*provisioner.Backend); ok && a.Price == nil {
+			// A cloud has a price, and choosing by cost needs it said.
+			if least, any := pb.LeastPerInstance(); any {
+				a.Price = &least
+				logger.Printf("provisioner: tells the control plane a node costs %.4f an hour, the cheapest instance type site policy allows (price_per_node_hour in %s says otherwise)", least, path)
+			}
 		}
 		mode := "plain pull"
 		if a.Config.LongPoll {
@@ -277,6 +560,12 @@ func runAgent(args []string) error {
 		decline := "takes all that policy allows"
 		if resolved.DeclineOverWait > 0 {
 			decline = "declines work that would wait over " + resolved.DeclineOverWait.String()
+		}
+		if resolved.ReturnAfter > 0 {
+			decline += "; hands back work not started after " + resolved.ReturnAfter.String()
+		}
+		if resolved.TimeoutElsewhere {
+			decline += "; a job that reaches its time limit here is to run elsewhere"
 		}
 		logger.Printf("scheduler %s; wait estimate %s; %s (options: %s)", backend.Name(), resolved.Wait, decline, path)
 		if *once {
@@ -291,15 +580,18 @@ func runAgent(args []string) error {
 	case "alloc":
 		// Run by the user at the site, with the user's own credentials there.
 		fs := flag.NewFlagSet("agent alloc", flag.ExitOnError)
-		dir := fs.String("dir", "", "agent directory")
+		dir := fs.String("dir", "", "the root under which each site's agent has its own directory, ROOT/NAME (default ~/.fluxq-agent)")
+		cluster := fs.String("cluster", os.Getenv("FLUXQ_CLUSTER"), "which site's agent, the one in ROOT/NAME (default $FLUXQ_CLUSTER, or the agent that joined from a machine like this one)")
 		name := fs.String("name", "", "a name for the allocation (default a1, a2, ...)")
 		nodes := fs.Int("nodes", 1, "nodes to ask the site for")
 		walltime := fs.Duration("time", time.Hour, "how long to hold them")
 		queue := fs.String("queue", "", "site queue to ask in")
 		bank := fs.String("bank", "", "site bank to charge")
 		_ = fs.Parse(args[1:])
-		if *dir == "" {
-			return fmt.Errorf("usage: fluxq agent alloc --dir D --nodes N --time 1h [--name A] [--queue Q] [--bank B]")
+		if d, err := agentDir(*dir, *cluster); err != nil {
+			return fmt.Errorf("agent %s: %w", args[0], err)
+		} else {
+			*dir = d
 		}
 		cfg, err := siteagent.ReadConfig(*dir)
 		if err != nil {
@@ -337,10 +629,13 @@ func runAgent(args []string) error {
 		return nil
 	case "allocs":
 		fs := flag.NewFlagSet("agent allocs", flag.ExitOnError)
-		dir := fs.String("dir", "", "agent directory")
+		dir := fs.String("dir", "", "the root under which each site's agent has its own directory, ROOT/NAME (default ~/.fluxq-agent)")
+		cluster := fs.String("cluster", os.Getenv("FLUXQ_CLUSTER"), "which site's agent, the one in ROOT/NAME (default $FLUXQ_CLUSTER, or the agent that joined from a machine like this one)")
 		_ = fs.Parse(args[1:])
-		if *dir == "" {
-			return fmt.Errorf("usage: fluxq agent allocs --dir D")
+		if d, err := agentDir(*dir, *cluster); err != nil {
+			return fmt.Errorf("agent %s: %w", args[0], err)
+		} else {
+			*dir = d
 		}
 		cfg, err := siteagent.ReadConfig(*dir)
 		if err != nil {
@@ -374,11 +669,17 @@ func runAgent(args []string) error {
 		return tw.Flush()
 	case "release":
 		fs := flag.NewFlagSet("agent release", flag.ExitOnError)
-		dir := fs.String("dir", "", "agent directory")
+		dir := fs.String("dir", "", "the root under which each site's agent has its own directory, ROOT/NAME (default ~/.fluxq-agent)")
+		cluster := fs.String("cluster", os.Getenv("FLUXQ_CLUSTER"), "which site's agent, the one in ROOT/NAME (default $FLUXQ_CLUSTER, or the agent that joined from a machine like this one)")
 		name := fs.String("name", "", "allocation to give back")
 		_ = fs.Parse(args[1:])
-		if *dir == "" || *name == "" {
-			return fmt.Errorf("usage: fluxq agent release --dir D --name A")
+		if *name == "" {
+			return fmt.Errorf("usage: fluxq agent release --name A [--cluster NAME | --dir D]")
+		}
+		if d, err := agentDir(*dir, *cluster); err != nil {
+			return fmt.Errorf("agent %s: %w", args[0], err)
+		} else {
+			*dir = d
 		}
 		backend, err := siteagent.BackendOf(*dir)
 		if err != nil {
@@ -393,10 +694,13 @@ func runAgent(args []string) error {
 		// Shows what `agent run` would use, and writes the commented template
 		// into a directory that was enrolled before there was one.
 		fs := flag.NewFlagSet("agent options", flag.ExitOnError)
-		dir := fs.String("dir", "", "agent directory")
+		dir := fs.String("dir", "", "the root under which each site's agent has its own directory, ROOT/NAME (default ~/.fluxq-agent)")
+		cluster := fs.String("cluster", os.Getenv("FLUXQ_CLUSTER"), "which site's agent, the one in ROOT/NAME (default $FLUXQ_CLUSTER, or the agent that joined from a machine like this one)")
 		_ = fs.Parse(args[1:])
-		if *dir == "" {
-			return fmt.Errorf("usage: fluxq agent options --dir D")
+		if d, err := agentDir(*dir, *cluster); err != nil {
+			return fmt.Errorf("agent %s: %w", args[0], err)
+		} else {
+			*dir = d
 		}
 		cfg, err := siteagent.ReadConfig(*dir)
 		if err != nil {
@@ -423,6 +727,9 @@ func runAgent(args []string) error {
 		fmt.Printf("long_poll:          %v\n", r.LongPoll || cfg.LongPoll)
 		fmt.Printf("wait:               %s\n", r.Wait)
 		fmt.Printf("decline_over_wait:  %s\n", r.DeclineOverWait)
+		fmt.Printf("return_after:       %s\n", r.ReturnAfter)
+		fmt.Printf("price_per_node_hour: %v\n", r.PricePerNodeHour)
+		fmt.Printf("on_timeout:         %s\n", map[bool]string{false: "stop", true: "elsewhere"}[r.TimeoutElsewhere])
 		if cfg.Manager == "kubernetes" {
 			k := r.Kubernetes
 			fmt.Printf("kubernetes:         namespace=%q context=%q kubeconfig=%q image=%q\n", k.Namespace, k.Context, k.Kubeconfig, k.Image)
@@ -430,11 +737,14 @@ func runAgent(args []string) error {
 		return nil
 	case "pause", "resume":
 		fs := flag.NewFlagSet("agent "+args[0], flag.ExitOnError)
-		dir := fs.String("dir", "", "agent directory")
+		dir := fs.String("dir", "", "the root under which each site's agent has its own directory, ROOT/NAME (default ~/.fluxq-agent)")
+		cluster := fs.String("cluster", os.Getenv("FLUXQ_CLUSTER"), "which site's agent, the one in ROOT/NAME (default $FLUXQ_CLUSTER, or the agent that joined from a machine like this one)")
 		reason := fs.String("reason", "", "why (pause only; kept in the agent directory for whoever looks next)")
 		_ = fs.Parse(args[1:])
-		if *dir == "" {
-			return fmt.Errorf("usage: fluxq agent %s --dir D", args[0])
+		if d, err := agentDir(*dir, *cluster); err != nil {
+			return fmt.Errorf("agent %s: %w", args[0], err)
+		} else {
+			*dir = d
 		}
 		if args[0] == "pause" {
 			if err := siteagent.Pause(*dir, *reason); err != nil {

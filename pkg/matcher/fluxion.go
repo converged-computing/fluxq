@@ -291,54 +291,81 @@ func (m *FluxionMatcher) RemoveSubsystem(clusterID, name string) error {
 	return nil
 }
 
-func (m *FluxionMatcher) Evaluate(js jobspec.Jobspec) []Candidate {
+func (m *FluxionMatcher) Evaluate(js jobspec.Jobspec) []Candidate { return m.evaluate(js, nil) }
+
+// EvaluateOn is Evaluate for the clusters named only: no other cluster's
+// graphs are asked.
+func (m *FluxionMatcher) EvaluateOn(js jobspec.Jobspec, clusters []string) []Candidate {
+	return m.evaluate(js, among(clusters))
+}
+
+func (m *FluxionMatcher) evaluate(js jobspec.Jobspec, want map[string]bool) []Candidate {
 	spec, specErr := js.ToFluxSpec()
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	out := make([]Candidate, 0, len(m.order))
-	for _, id := range m.order {
-		cc := m.clusters[id]
-		c := Candidate{Cluster: id}
-
-		// containment feasibility (structural). No containment => not feasible.
-		contOK := cc.cont != nil && specErr == nil && cc.cont.satisfy(spec)
-		if !contOK {
-			c.Missing = append(c.Missing, graph.ContainmentSubsystem)
+	order := m.order
+	if want != nil {
+		order = make([]string, 0, len(want))
+		for _, id := range m.order {
+			if want[id] {
+				order = append(order, id)
+			}
 		}
-
-		// each requested subsystem satisfied against its OWN worker.
-		subsOK := true
-		for sub := range js.Requires {
-			ok := false
-			if ctx := cc.subsystems[sub]; ctx != nil {
+	}
+	// Each graph is a worker process of its own, so they are all asked at
+	// the same time (together.go): containment for structure, and each
+	// subsystem the job requires against its own graph.
+	subs := required(js)
+	n := len(order)
+	contOK, ok := make([]bool, n), make([][]bool, n)
+	run := newTogether()
+	for i, id := range order {
+		cc := m.clusters[id]
+		// containment feasibility (structural). No containment => not feasible.
+		if cc.cont != nil && specErr == nil {
+			run.Go(func() { contOK[i] = cc.cont.satisfy(spec) })
+		}
+		ok[i] = make([]bool, len(subs))
+		for k, sub := range subs {
+			ctx := cc.subsystems[sub]
+			if ctx == nil {
+				continue
+			}
+			run.Go(func() {
 				// OR across concrete alternatives (anyof): satisfy if any renders
 				// and matches against this subsystem's graph.
 				for _, concrete := range jobspec.ExpandSection(js.Requires[sub]) {
 					if ss, err := jobspec.SubsystemFluxSpec(concrete); err == nil && ctx.w.satisfy(ss) {
-						ok = true
-						break
+						ok[i][k] = true
+						return
 					}
 				}
-			}
-			if ok {
-				c.Matched = append(c.Matched, sub)
-			} else {
-				c.Missing = append(c.Missing, sub)
-				subsOK = false
-			}
+			})
 		}
-
-		c.Feasible = contOK && subsOK
+	}
+	run.Wait()
+	out := make([]Candidate, n)
+	for i, id := range order {
+		cc := m.clusters[id]
+		c := &out[i]
+		c.Cluster = id
+		if !contOK[i] {
+			c.Missing = append(c.Missing, graph.ContainmentSubsystem)
+		}
+		subsOK := gate(c, subs, ok[i])
+		c.Feasible = contOK[i] && subsOK
 		// A cluster allocated from here is asked; one that is not always has
 		// room as far as we can know.
 		c.FreeNow = c.Feasible
 		if c.Feasible && !cc.contDescriptive {
-			c.FreeNow = cc.fits(spec)
+			run.Go(func() { c.FreeNow = cc.fits(spec) })
 		}
-		if c.FreeNow {
-			c.FreeNodes = js.Nodes() // at least; Fluxion is not asked to count
+	}
+	run.Wait()
+	for i := range out {
+		if out[i].FreeNow {
+			out[i].FreeNodes = js.Nodes() // at least; Fluxion is not asked to count
 		}
-		out = append(out, c)
 	}
 	return out
 }
