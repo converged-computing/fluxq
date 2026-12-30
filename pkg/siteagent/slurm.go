@@ -2,12 +2,11 @@ package siteagent
 
 // A Slurm site.
 //
-// NOT YET RUN AGAINST A REAL SLURM. Everything here is written from Slurm's
-// documented command-line formats and tested only against canned output
-// (slurm_test.go), because there is no Slurm where this was written. Before
-// it is relied on it must be run on a real cluster, and the things most
-// likely to be wrong are listed at each step as "CHECK ON A REAL CLUSTER".
-// The Flux backend is tested against real Flux; this one must be too.
+// Tested against canned output (slurm_test.go) and against a real Slurm on
+// one node without accounting (slurm_real_test.go, Slurm 22.05). It has not
+// run at a production site: what one node cannot show (GPUs, partitions, the
+// accounting database, flagged node states) is still marked "CHECK ON A REAL
+// CLUSTER" at each step.
 //
 // Like the Flux backend it only ever runs Slurm's own commands, each as an
 // argument vector. The one place text is composed is the batch script, and
@@ -39,6 +38,9 @@ type Slurm struct {
 	// Run, when set, is called in place of running a command. It is how the
 	// tests supply Slurm's output; nothing else should set it.
 	Run func(stdin []byte, name string, args ...string) ([]byte, error)
+	// StepDir is where the steps run in allocations are recorded (see
+	// slurm_alloc.go). Empty is a directory under the user's home.
+	StepDir string
 }
 
 func (s Slurm) Name() string { return "slurm" }
@@ -82,8 +84,16 @@ type slurmNode struct {
 // CHECK ON A REAL CLUSTER: the %G (generic resources) text, for instance
 // "gpu:2", "gpu:a100:4(S:0-1)", "gpu:a100:2,gpu:v100:2", "(null)"; and the
 // short state names, which carry a suffix for flags ("idle~", "down*").
-func (s Slurm) nodes() (map[string]slurmNode, error) {
-	out, err := s.run(nil, "sinfo", "--noheader", "--Node", "--format=%N|%c|%G|%t")
+func (s Slurm) nodes() (map[string]slurmNode, error) { return s.nodesOf("") }
+
+// nodesOf lists only the nodes in a Slurm host list ("n[01-04],g02") when one
+// is given.
+func (s Slurm) nodesOf(list string) (map[string]slurmNode, error) {
+	args := []string{"--noheader", "--Node", "--format=%N|%c|%G|%t"}
+	if list != "" {
+		args = append(args, "--nodes="+list)
+	}
+	out, err := s.run(nil, "sinfo", args...)
 	if err != nil {
 		return nil, err
 	}
@@ -135,6 +145,10 @@ func (s Slurm) Resources(cluster string) (*graph.JGF, error) {
 	if err != nil {
 		return nil, err
 	}
+	return slurmGraph(cluster, nodes)
+}
+
+func slurmGraph(cluster string, nodes map[string]slurmNode) (*graph.JGF, error) {
 	type sig struct{ cores, gpus int }
 	count := map[sig]int{}
 	for _, n := range nodes {
@@ -195,7 +209,30 @@ func (s Slurm) Status(id string) (JobStatus, error) {
 	if out, err := s.run(nil, "scontrol", "show", "job", "--oneliner", id); err == nil {
 		f := slurmFields(string(out))
 		if st := f["JobState"]; st != "" {
-			return slurmStatus(st, f["ExitCode"], f["Reason"])
+			js, err := slurmStatus(st, f["ExitCode"], f["Reason"])
+			// For a waiting job, StartTime is when Slurm's scheduler has
+			// planned to start it ("Unknown" until it has).
+			if err == nil && js.State == protocol.WorkPending {
+				if t, ok := slurmTime(f["StartTime"]); ok {
+					js.StartAt = &t
+				}
+			}
+			if err == nil && (js.State == protocol.WorkRunning || js.State == protocol.WorkCompleted || js.State == protocol.WorkFailed) {
+				// Once a job has started, StartTime is when it did.
+				submit, ok1 := slurmTime(f["SubmitTime"])
+				began, ok2 := slurmTime(f["StartTime"])
+				if ok1 && ok2 && !began.Before(submit) {
+					w := began.Sub(submit).Seconds()
+					js.WaitedS = &w
+				}
+			}
+			if err == nil && js.State == protocol.WorkCancelled {
+				// Only the accounting record says who: "CANCELLED by 1000".
+				if acct, err := s.run(nil, "sacct", "--noheader", "--allocations", "--parsable2", "--jobs", id, "--format=State"); err == nil {
+					js.CancelledBy, js.Detail = slurmCancelledBy(strings.SplitN(strings.TrimSpace(string(acct)), "\n", 2)[0])
+				}
+			}
+			return js, err
 		}
 	}
 	out, err := s.run(nil, "sacct", "--noheader", "--allocations", "--parsable2", "--jobs", id, "--format=State,ExitCode")
@@ -223,9 +260,24 @@ func slurmFields(line string) map[string]string {
 	return out
 }
 
+// slurmCancelledBy reads who cancelled a job out of sacct's state,
+// "CANCELLED by 1000". Anything else says nothing.
+func slurmCancelledBy(state string) (by, detail string) {
+	f := strings.Fields(state)
+	if len(f) != 3 || !strings.EqualFold(f[0], "CANCELLED") || f[1] != "by" {
+		return "", ""
+	}
+	uid, err := strconv.Atoi(f[2])
+	if err != nil {
+		return "", ""
+	}
+	return cancelledBy(uid)
+}
+
 // slurmStatus maps a Slurm job state. exit is "code:signal".
 func slurmStatus(state, exit, reason string) (JobStatus, error) {
 	// sacct writes "CANCELLED by 1000".
+	by, byDetail := slurmCancelledBy(state)
 	state = strings.ToUpper(strings.Fields(state + " x")[0])
 	var e *protocol.Exit
 	if f := strings.Split(exit, ":"); len(f) == 2 {
@@ -246,7 +298,7 @@ func slurmStatus(state, exit, reason string) (JobStatus, error) {
 	case "COMPLETED":
 		return JobStatus{State: protocol.WorkCompleted, Exit: e}, nil
 	case "CANCELLED", "REVOKED":
-		return JobStatus{State: protocol.WorkCancelled}, nil
+		return JobStatus{State: protocol.WorkCancelled, CancelledBy: by, Detail: byDetail}, nil
 	case "TIMEOUT":
 		return JobStatus{State: protocol.WorkFailed, Exit: e, Detail: "walltime exceeded"}, nil
 	case "FAILED", "NODE_FAIL", "BOOT_FAIL", "DEADLINE", "OUT_OF_MEMORY", "PREEMPTED":
@@ -405,6 +457,14 @@ func shellQuote(text string) (string, error) {
 // --qos), and that --ntasks with --cpus-per-task lays the job out as the
 // jobspec's slots would.
 func RenderSlurm(signed []byte, work string, attempt int) ([]byte, error) {
+	return renderSlurm(signed, work, attempt, "")
+}
+
+// renderSlurm writes the batch script, or, when inJob names a running job,
+// the script of a step in it: the same translation with the options on srun's
+// own command line, since nothing reads "#SBATCH" lines there. A step takes
+// no partition or account; it runs on what the job already holds.
+func renderSlurm(signed []byte, work string, attempt int, inJob string) ([]byte, error) {
 	if !validWork(work, attempt) {
 		return nil, errors.New("work id is not valid")
 	}
@@ -433,13 +493,30 @@ func RenderSlurm(signed []byte, work string, attempt int) ([]byte, error) {
 	}
 	var b strings.Builder
 	b.WriteString("#!/bin/sh\n")
-	directive := func(format string, args ...any) { fmt.Fprintf(&b, "#SBATCH "+format+"\n", args...) }
+	var step []string
+	directive := func(format string, args ...any) {
+		if inJob != "" {
+			step = append(step, fmt.Sprintf(format, args...))
+			return
+		}
+		fmt.Fprintf(&b, "#SBATCH "+format+"\n", args...)
+	}
 	name := js.Name()
 	if !slurmWord.MatchString(name) {
 		name = "fluxq"
 	}
+	if inJob != "" {
+		// The step is found again by this name (stepKey), and the first line
+		// after the interpreter tells Submit which piece of work this is.
+		name = stepKey(work, attempt)
+		fmt.Fprintf(&b, "%s%s\n", stepMark, name)
+		directive("--jobid=%s", inJob)
+		directive("--exclusive") // cores of its own, also where that is not the default
+	}
 	directive("--job-name=%s", name)
-	directive("--comment=fluxq:%s/%d", work, attempt) // validWork: letters, digits, . _ -
+	if inJob == "" {
+		directive("--comment=fluxq:%s/%d", work, attempt) // validWork: letters, digits, . _ -
+	}
 	directive("--nodes=%d", nodes)
 	directive("--ntasks=%d", tasks)
 	if coresPerSlot > 1 {
@@ -463,7 +540,9 @@ func RenderSlurm(signed []byte, work string, attempt int) ([]byte, error) {
 		if !ok || !slurmWord.MatchString(text) {
 			return nil, fmt.Errorf("attributes.system.%s cannot be written as a Slurm option", key)
 		}
-		directive("%s=%s", flag, text)
+		if inJob == "" {
+			directive("%s=%s", flag, text)
+		}
 	}
 	if env, present := sys["environment"]; present {
 		vars, ok := env.(map[string]any)
@@ -499,7 +578,11 @@ func RenderSlurm(signed []byte, work string, attempt int) ([]byte, error) {
 		fmt.Fprintf(&b, "cd -- %s || exit 1\n", q)
 	}
 	// "--" ends srun's own options: the command is never read as one.
-	b.WriteString("exec srun --")
+	b.WriteString("exec srun")
+	for _, opt := range step {
+		b.WriteString(" " + opt) // numbers and names matched above, never free text
+	}
+	b.WriteString(" --")
 	for _, arg := range command {
 		q, err := shellQuote(arg)
 		if err != nil {
@@ -555,4 +638,63 @@ func slurmSlots(rs []jobspec.Resource) (slots, coresPerSlot int) {
 	}
 	walk(rs, 1)
 	return slots, coresPerSlot
+}
+
+// slurmTime reads a time as Slurm prints it: local to the site, no zone.
+func slurmTime(v string) (time.Time, bool) {
+	t, err := time.ParseInLocation("2006-01-02T15:04:05", v, time.Local)
+	if err != nil {
+		return time.Time{}, false
+	}
+	return t.UTC(), true
+}
+
+var slurmWouldStart = regexp.MustCompile(`to start at (\S+)`)
+
+// WouldStart asks Slurm itself when a job of this size and time limit would
+// start if it were submitted now (`sbatch --test-only`, which submits
+// nothing). The answer is the scheduler's; nothing is worked out here.
+func (s Slurm) WouldStart(nodes, limitS int, queue, bank string) (time.Time, bool, error) {
+	args := []string{"--test-only", "--exclusive", fmt.Sprintf("--nodes=%d", nodes)}
+	if queue != "" {
+		args = append(args, "--partition="+queue)
+	}
+	if bank != "" {
+		args = append(args, "--account="+bank)
+	}
+	if limitS > 0 {
+		args = append(args, fmt.Sprintf("--time=%d", (limitS+59)/60))
+	}
+	args = append(args, "--wrap", "true")
+	// Slurm answers on standard error, and with a failing status on some
+	// versions, so both streams are read whatever the status.
+	text, err := s.both("sbatch", args...)
+	if m := slurmWouldStart.FindStringSubmatch(text); m != nil {
+		if t, ok := slurmTime(m[1]); ok {
+			return t, true, nil
+		}
+	}
+	if err != nil {
+		return time.Time{}, false, fmt.Errorf("sbatch --test-only: %s", protocol.Clean(strings.TrimSpace(text), 200))
+	}
+	return time.Time{}, false, nil
+}
+
+// both runs a command and returns what it wrote to either stream.
+func (s Slurm) both(name string, args ...string) (string, error) {
+	if s.Run != nil {
+		out, err := s.Run(nil, name, args...)
+		if err != nil {
+			return string(out) + err.Error(), err
+		}
+		return string(out), nil
+	}
+	timeout := s.Timeout
+	if timeout <= 0 {
+		timeout = 30 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, name, args...).CombinedOutput()
+	return string(out), err
 }

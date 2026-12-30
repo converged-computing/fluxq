@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "fluxq-client"
 version = "0.1.0"
-description = "fluxq Python client. Subcommands author and (later) submit jobs; `select` chooses the best container per application."
+description = "fluxq Python client. `select` chooses the best container per application; `prepare` has an agent carry out an instruction at each site by writing the jobs that do it."
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }
@@ -15,6 +15,7 @@ dependencies = ["behalf>=0.1", "anyio>=4"]
 claude = ["behalf[claude]>=0.1"]
 gemini = ["behalf[gemini]>=0.1"]
 aws    = ["behalf[aws]>=0.1"]
+grpc   = ["grpcio>=1.86.1", "protobuf>=7.37.0"]
 dev    = ["pytest>=8"]
 
 [project.scripts]

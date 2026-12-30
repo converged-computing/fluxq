@@ -1,7 +1,9 @@
 package matcher
 
 import (
+	"encoding/json"
 	"fmt"
+	"slices"
 	"sync"
 
 	"github.com/converged-computing/fluxq/pkg/graph"
@@ -26,7 +28,21 @@ func Compose(f Feasibility, p Placement) Matcher {
 			same = fm == pm
 		}
 	}
-	return &composed{f: f, p: p, same: same, owned: map[string]bool{}}
+	return &composed{f: f, p: p, same: same, owned: map[string]bool{},
+		remember: true, said: map[string]map[string]Candidate{}, graphs: map[string]uint64{}}
+}
+
+// Rememberer is what Compose returns besides a Matcher. Whether a cluster
+// could run a job is a question about its graphs and the job's request, and
+// the answer holds until one of that cluster's graphs changes, so it is kept
+// and the graph is not asked the same thing twice: jobs that ask for the same
+// resources share one answer. Remember(false) turns that off, for measuring
+// what a search costs.
+type Rememberer interface {
+	Remember(on bool)
+	// Asked is how many times the feasibility engine has been asked about a
+	// cluster, and how many answers were given from memory instead.
+	Asked() (asked, remembered int)
 }
 
 type composed struct {
@@ -36,7 +52,137 @@ type composed struct {
 
 	mu     sync.Mutex
 	owned  map[string]bool // cluster id -> allocated from here
+	order  []string        // the clusters, in the order they were added
 	shared int             // counter for placements that take nothing
+
+	// What the feasibility engine said, cluster by cluster and request by
+	// request (said), dropped for a cluster whenever one of its graphs
+	// changes (graphs counts those changes, so an answer worked out across a
+	// change is not kept).
+	remember          bool
+	said              map[string]map[string]Candidate
+	graphs            map[string]uint64
+	kept              int
+	asked, remembered int
+}
+
+// maxKept bounds what is remembered. Past it everything is dropped and
+// asked again as needed: simple, and a fleet's jobs come in few shapes.
+const maxKept = 100000
+
+func (c *composed) Remember(on bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.remember = on
+	c.said, c.kept = map[string]map[string]Candidate{}, 0
+}
+
+func (c *composed) Asked() (int, int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.asked, c.remembered
+}
+
+// changed is called when a graph of the cluster may be different: what was
+// said of it no longer holds.
+func (c *composed) changed(id string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.graphs[id]++
+	c.kept -= len(c.said[id])
+	delete(c.said, id)
+}
+
+// request is what of a job a feasibility answer depends on: the resources
+// it asks for, the subsystems it requires, and the two attributes a
+// scheduler reads when matching (how long, and constraints on where). Two
+// jobs alike in these get the same answer whatever they run. Empty when it
+// cannot be written down: such a job is always asked about.
+func request(js jobspec.Jobspec) string {
+	k := struct {
+		R []jobspec.Resource            `json:"r"`
+		Q map[string][]jobspec.Resource `json:"q,omitempty"`
+		D any                           `json:"d,omitempty"`
+		C any                           `json:"c,omitempty"`
+	}{R: js.Resources, Q: js.Requires}
+	if js.Attributes != nil {
+		k.D, k.C = js.Attributes.System["duration"], js.Attributes.System["constraints"]
+	}
+	b, err := json.Marshal(k)
+	if err != nil {
+		return ""
+	}
+	return string(b)
+}
+
+// feasibility is the feasibility engine's answer for the clusters named (nil:
+// every cluster), in the order the clusters were added. A cluster it has
+// answered for on the same request, with no graph of it changed since, is
+// not asked again. The one answer that is never kept is "feasible" on a
+// cluster this same engine allocates from: its free capacity comes with the
+// answer and changes with every job placed.
+func (c *composed) feasibility(js jobspec.Jobspec, clusters []string) []Candidate {
+	key := request(js)
+	want := among(clusters)
+	c.mu.Lock()
+	if !c.remember || key == "" {
+		c.mu.Unlock()
+		if clusters == nil {
+			return c.f.Evaluate(js)
+		}
+		return EvaluateOn(c.f, js, clusters)
+	}
+	have := map[string]Candidate{}
+	at := map[string]uint64{}
+	var ask, in []string
+	for _, id := range c.order {
+		if want != nil && !want[id] {
+			continue
+		}
+		in = append(in, id)
+		if cand, ok := c.said[id][key]; ok {
+			have[id] = cand
+			c.remembered++
+			continue
+		}
+		ask = append(ask, id)
+		at[id] = c.graphs[id]
+		c.asked++
+	}
+	c.mu.Unlock()
+
+	fresh := EvaluateOn(c.f, js, ask)
+
+	c.mu.Lock()
+	for _, cand := range fresh {
+		id := cand.Cluster
+		have[id] = cand
+		owned, known := c.owned[id]
+		if !known || c.graphs[id] != at[id] || (cand.Feasible && owned && c.same) {
+			continue
+		}
+		if c.kept >= maxKept {
+			c.said, c.kept = map[string]map[string]Candidate{}, 0
+		}
+		if c.said[id] == nil {
+			c.said[id] = map[string]Candidate{}
+		}
+		if _, there := c.said[id][key]; !there {
+			c.kept++
+		}
+		c.said[id][key] = cand
+	}
+	c.mu.Unlock()
+
+	out := make([]Candidate, 0, len(in))
+	for _, id := range in {
+		if cand, ok := have[id]; ok {
+			// The caller gets its own copy: what is kept is not theirs to change.
+			cand.Matched, cand.Missing = slices.Clone(cand.Matched), slices.Clone(cand.Missing)
+			out = append(out, cand)
+		}
+	}
+	return out
 }
 
 func (c *composed) isOwned(id string) (owned, known bool) {
@@ -60,7 +206,11 @@ func (c *composed) AddCluster(cg graph.ClusterGraph) error {
 	c.mu.Lock()
 	was, known := c.owned[cg.ID]
 	c.owned[cg.ID] = owned
+	if !known {
+		c.order = append(c.order, cg.ID)
+	}
 	c.mu.Unlock()
+	c.changed(cg.ID)
 	if known && was && !owned && !c.same {
 		_ = c.p.RemoveCluster(cg.ID) // re-registered as shared
 	}
@@ -71,7 +221,9 @@ func (c *composed) RemoveCluster(id string) error {
 	owned, _ := c.isOwned(id)
 	c.mu.Lock()
 	delete(c.owned, id)
+	c.order = slices.DeleteFunc(c.order, func(o string) bool { return o == id })
 	c.mu.Unlock()
+	defer c.changed(id)
 	if owned && !c.same {
 		_ = c.p.RemoveCluster(id)
 	}
@@ -79,6 +231,7 @@ func (c *composed) RemoveCluster(id string) error {
 }
 
 func (c *composed) AddSubsystem(clusterID, name string, g *graph.JGF, descriptive bool) error {
+	defer c.changed(clusterID)
 	if err := c.f.AddSubsystem(clusterID, name, g, descriptive); err != nil {
 		return err
 	}
@@ -89,6 +242,7 @@ func (c *composed) AddSubsystem(clusterID, name string, g *graph.JGF, descriptiv
 }
 
 func (c *composed) RemoveSubsystem(clusterID, name string) error {
+	defer c.changed(clusterID)
 	if owned, _ := c.isOwned(clusterID); owned && !c.same {
 		_ = c.p.RemoveSubsystem(clusterID, name)
 	}
@@ -100,7 +254,19 @@ func (c *composed) RemoveSubsystem(clusterID, name string) error {
 // cluster that is not owned, "free now" is not ours to know, so a feasible one
 // is reported as worth offering to.
 func (c *composed) Evaluate(js jobspec.Jobspec) []Candidate {
-	cands := c.f.Evaluate(js)
+	return c.corrected(js, c.feasibility(js, nil))
+}
+
+// EvaluateOn is Evaluate for the clusters named only: neither engine is
+// asked about any other.
+func (c *composed) EvaluateOn(js jobspec.Jobspec, clusters []string) []Candidate {
+	if len(clusters) == 0 {
+		return nil
+	}
+	return c.corrected(js, c.feasibility(js, clusters))
+}
+
+func (c *composed) corrected(js jobspec.Jobspec, cands []Candidate) []Candidate {
 	prober, _ := c.p.(Prober)
 	for i := range cands {
 		if !cands[i].Feasible {

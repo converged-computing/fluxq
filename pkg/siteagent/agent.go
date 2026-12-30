@@ -11,6 +11,7 @@ package siteagent
 
 import (
 	"bytes"
+	"compress/gzip"
 	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/hex"
@@ -28,6 +29,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/converged-computing/fluxq/pkg/graph"
 	"github.com/converged-computing/fluxq/pkg/identity"
 	"github.com/converged-computing/fluxq/pkg/protocol"
 )
@@ -53,6 +55,8 @@ type Config struct {
 	// on where offer latency matters, such as many short jobs into an owned
 	// allocation.
 	LongPoll bool `json:"long_poll,omitempty"`
+	// EnrolledOn is the host the agent joined from (see CheckHost).
+	EnrolledOn string `json:"enrolled_on,omitempty"`
 }
 
 // Transport carries one exchange with the control plane: hand over a batch,
@@ -122,10 +126,30 @@ type entry struct {
 	Nodes       int        `json:"nodes,omitempty"`
 	SubmittedAt *time.Time `json:"submitted_at,omitempty"`
 	PredictedS  *int       `json:"predicted_s,omitempty"`
+	// QueuedAt is when a job went into the shared queue, kept for as long as
+	// it has not started, so one that waits past the site's limit can be
+	// handed back. Returning marks one the agent has removed for that reason:
+	// when the scheduler confirms it is gone it is reported as returned, not
+	// as cancelled.
+	QueuedAt  *time.Time `json:"queued_at,omitempty"`
+	Returning bool       `json:"returning,omitempty"`
+	// TakenBack marks a job the control plane asked for back (a withdraw),
+	// with what it said and how long it means to leave this site alone.
+	TakenBack       string `json:"taken_back,omitempty"`
+	TakenBackRetryS int    `json:"taken_back_retry_s,omitempty"`
+	// ExpectedStart is the start time the scheduler last gave for the job
+	// while it waits, as it was last reported.
+	ExpectedStart *time.Time `json:"expected_start,omitempty"`
+	// Rendered is the site's own job as it was submitted, kept while the
+	// work is live so that the site can start it again itself after a
+	// failure that was the site's. Restarts counts the times it has.
+	Rendered []byte `json:"rendered,omitempty"`
+	Restarts int    `json:"restarts,omitempty"`
 }
 
 func (e entry) over() bool {
-	return e.State == protocol.WorkCompleted || e.State == protocol.WorkFailed || e.State == protocol.WorkCancelled
+	return e.State == protocol.WorkCompleted || e.State == protocol.WorkFailed ||
+		e.State == protocol.WorkCancelled || e.State == protocol.WorkReturned
 }
 
 // used is the agent's memory of one signed statement: which work it belongs
@@ -135,6 +159,10 @@ type used struct {
 	Work     string    `json:"work"`
 	Attempts []int     `json:"attempts"`
 	NotAfter time.Time `json:"not_after"`
+	// Max is how many starts the signature allows here. A start the site
+	// makes itself after a failure is spent from the same allowance, and is
+	// recorded in Attempts as a negative number.
+	Max int `json:"max,omitempty"`
 }
 
 type state struct {
@@ -158,11 +186,36 @@ type Agent struct {
 	HTTP    *http.Client
 	// Transport defaults to signed pull over HTTPS.
 	Transport Transport
+	// QueueEvery bounds how long the agent goes without reading the site's
+	// whole queue for the wait estimate. Reading it lists every user's jobs,
+	// which on a large site is not something to ask of a login node on every
+	// pull: the agent spends no more than a twentieth of its time on it, so
+	// a read that took 2s is not repeated for 40s, and never waits longer
+	// than this. A small site is read on every pull. Zero: every pull.
+	QueueEvery time.Duration
+	queueRead  time.Time
+	queueCost  time.Duration
 	// Estimator says how long a new job would wait here; nil is FCFS.
 	Estimator WaitEstimator
 	// Decider is asked about each offer the site's policy allows; nil takes
 	// them all. It is consulted after policy, never in place of it.
 	Decider Decider
+	// ReturnAfter, when positive, is how long a job the agent accepted may
+	// sit unstarted in the shared queue before the agent removes it and hands
+	// it back to the control plane to be placed somewhere else.
+	ReturnAfter time.Duration
+	// SiteQueue and SiteBank are the queue and bank the site puts a job in
+	// when the job names none: the first of each list in policy.json, read
+	// again on every pull. Their names are the site's, so a job offered to
+	// several sites cannot carry them. Empty leaves it to the scheduler's
+	// default.
+	SiteQueue, SiteBank string
+	// OnFailure decides what the site advises when a job it started fails.
+	// Nil is DefaultOnFailure.
+	OnFailure OnFailure
+	// Price, when set, is what the site tells the control plane one of its
+	// nodes costs the user for an hour. Nil says nothing.
+	Price *float64
 
 	key   ed25519.PrivateKey
 	keyID string
@@ -170,14 +223,30 @@ type Agent struct {
 
 	sliceHash  string // hash of our current graph
 	sliceJSON  []byte
-	sliceKnown string // hash the control plane said it holds
+	sliceGraph *graph.JGF // the graph that hash is of, as the backend returned it
+	sliceKnown string     // hash the control plane said it holds
 
 	baseWait []protocol.ETABucket // the last FCFS estimate, before any correction
 	sentWait []protocol.ETABucket // the last estimate reported
 
-	paused     bool                   // what the last heartbeat said
-	owned      map[string]*ownedAlloc // allocations held here, by name
-	ownedKnown map[string]string      // name -> graph hash the control plane holds
+	paused bool // what the last heartbeat said
+
+	resourcesErr string // the resource query's last failure, so it is logged once
+	// noWait and saidWait: whether the last wait estimate was empty, and
+	// whether its size has been logged yet.
+	noWait, saidWait bool
+	owned            map[string]*ownedAlloc // allocations held here, by name
+	ownedKnown       map[string]string      // name -> graph hash the control plane holds
+
+	// What the site says of itself beyond its resources (subsystems.go).
+	subsystems        map[string]*subsystemFile // by name, as last read from DIR/subsystems
+	subsystemsKnown   map[string]string         // name -> graph hash the control plane holds
+	subsystemsSkipped map[string]bool           // files left out, so each is said once
+	subsystemsErr     string                    // the directory's last failure, said once
+
+	// How the account's owner wants work run here (preferences.go).
+	preferences      preferencesFile // DIR/preferences.md as last read
+	preferencesKnown string          // hash of the text the control plane holds
 }
 
 // ownedAlloc is an allocation as the running agent tracks it.
@@ -219,14 +288,37 @@ func (a *Agent) logf(format string, args ...any) {
 
 // InitOptions are what `agent init` needs.
 type InitOptions struct {
-	Dir       string
-	Token     string // enrollment token from the owner
-	Principal string // the owner's public key, brought to the site by the owner
+	Dir   string
+	Token string // enrollment token from the owner
+	// Principal is the public key whose signed jobs the agent will run.
+	// Empty, when asking to join: the owner who approves the request.
+	Principal string
+	// Trusted, when set, is called with the id of that key once it is known.
+	Trusted func(key string)
 	// AllowPlainHTTP permits an http://localhost control plane (tests, demos).
 	AllowPlainHTTP bool
 	// Cluster, when set, is the name the owner expects this site to get. The
 	// name comes back from the control plane; this makes the agent check it.
 	Cluster string
+	// Manager, when set, is the site's scheduler, said by whoever starts the
+	// agent. Empty: the agent looks for it (DetectManager). Either way it
+	// counts only when the enrollment left the scheduler to the agent.
+	Manager string
+
+	// Without a Token the agent asks to join and waits for the owner to
+	// approve it. Server and Pin say which control plane (both are public),
+	// and Cluster is then the name it asks for.
+	Server, Pin string
+	// Allocations asks to report allocations made here as clusters.
+	Allocations bool
+	// Provisioner asks to join as a provisioner: there is no scheduler to
+	// find, and the agent may open a backend that creates instances.
+	Provisioner bool
+	// Wait is how long to wait for the owner (default 30 minutes), and
+	// Asked, when set, is called once with the id of the key the agent made,
+	// which is what the owner is shown.
+	Wait  time.Duration
+	Asked func(key string)
 }
 
 // Bounds on what the control plane can make an agent hold. The agent trusts
@@ -248,6 +340,8 @@ var (
 	agentID   = regexp.MustCompile(`^agt_[A-Za-z0-9_-]{1,64}$`)
 	siteName  = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,62}$`)
 	workIDSet = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:-]*$`)
+	// queueName is a queue, partition, bank or account name.
+	queueName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
 )
 
 // validWork reports whether a work id and attempt from the control plane are
@@ -268,20 +362,36 @@ func clampHeartbeat(s int) int {
 	return s
 }
 
-// Init enrolls a new agent: it makes a key that never leaves dir, trades the
-// single-use token for an identity, and writes a starting policy that trusts
+func askingPath(dir string) string { return keyPath(dir) + ".asking" }
+
+// Init enrolls a new agent: it makes a key that never leaves dir, has it
+// admitted (by asking and waiting for the owner, or with a single-use token), and writes a starting policy that trusts
 // exactly one principal.
 func Init(opt InitOptions) (Config, error) {
 	var cfg Config
-	principal, err := identity.ParsePublicOrFile(opt.Principal)
-	if err != nil {
-		return cfg, fmt.Errorf("--principal: %w", err)
+	asking := opt.Token == ""
+	var principal ed25519.PublicKey
+	var err error
+	if opt.Principal != "" {
+		if principal, err = identity.ParsePublicOrFile(opt.Principal); err != nil {
+			return cfg, fmt.Errorf("--principal: %w", err)
+		}
+	} else if !asking {
+		return cfg, errors.New("with an enrollment token the agent needs --principal: the public key whose signed jobs it will run")
 	}
-	boot, err := protocol.DecodeBootstrap(opt.Token)
-	if err != nil {
-		return cfg, err
+	if asking {
+		if opt.Server == "" || !siteName.MatchString(opt.Cluster) {
+			return cfg, errors.New("without an enrollment token the agent asks to join: it needs the control plane's URL and the cluster name to ask for")
+		}
+		cfg = Config{URL: strings.TrimRight(opt.Server, "/"), Pin: opt.Pin, AllowPlainHTTP: opt.AllowPlainHTTP}
+	} else {
+		boot, err := protocol.DecodeBootstrap(opt.Token)
+		if err != nil {
+			return cfg, err
+		}
+		opt.Token = boot.Secret
+		cfg = Config{URL: strings.TrimRight(boot.URL, "/"), Pin: boot.Pin, AllowPlainHTTP: opt.AllowPlainHTTP}
 	}
-	cfg = Config{URL: strings.TrimRight(boot.URL, "/"), Pin: boot.Pin, AllowPlainHTTP: opt.AllowPlainHTTP}
 	if err := cfg.clientOptions().CheckURL(cfg.URL); err != nil {
 		return cfg, err
 	}
@@ -291,6 +401,9 @@ func Init(opt InitOptions) (Config, error) {
 	// A policy already in the directory is kept, so it must be one that
 	// trusts this principal: finding out after the token is spent is too late.
 	if _, trusted, err := LoadPolicy(PolicyPath(opt.Dir)); err == nil {
+		if principal == nil {
+			return cfg, fmt.Errorf("%s already exists; name its principal with --principal, or remove it", PolicyPath(opt.Dir))
+		}
 		if _, ok := trusted[identity.KeyID(principal)]; !ok {
 			return cfg, fmt.Errorf("%s already exists and does not list this principal; edit or remove it first", PolicyPath(opt.Dir))
 		}
@@ -303,30 +416,96 @@ func Init(opt InitOptions) (Config, error) {
 	if err := os.Chmod(opt.Dir, 0o700); err != nil {
 		return cfg, err
 	}
-	pub, priv, err := identity.GenerateKey()
-	if err != nil {
-		return cfg, err
+	// A key made while asking is kept beside where it will live, so that an
+	// init that was interrupted is the same agent when it is run again, and
+	// not a second one asking for the same name.
+	var pub ed25519.PublicKey
+	var priv ed25519.PrivateKey
+	if asking {
+		if priv, err = identity.LoadPrivate(askingPath(opt.Dir)); err == nil {
+			pub = priv.Public().(ed25519.PublicKey)
+		}
+	}
+	if priv == nil {
+		if pub, priv, err = identity.GenerateKey(); err != nil {
+			return cfg, err
+		}
+		if asking {
+			if err := identity.SavePrivate(askingPath(opt.Dir), priv); err != nil {
+				return cfg, err
+			}
+		}
 	}
 	client, err := cfg.clientOptions().HTTPClient(30 * time.Second)
 	if err != nil {
 		return cfg, err
 	}
-	body, _ := json.Marshal(protocol.RegisterRequest{Token: boot.Secret, AgentVersion: Version,
-		Capabilities: []string{"submit", "cancel"}, PublicKey: identity.EncodePublic(pub)})
-	req, err := http.NewRequest("POST", cfg.URL+"/v1/agents/register", bytes.NewReader(body))
-	if err != nil {
-		return cfg, err
+	// What scheduler is here, for an enrollment that left it to the agent.
+	found := opt.Manager
+	if opt.Provisioner {
+		found = "provisioner"
 	}
-	req.Header.Set("Content-Type", "application/json")
-	identity.SignRequest(req, body, identity.KeyID(pub), priv, time.Now())
-	resp, err := client.Do(req)
-	if err != nil {
-		return cfg, fmt.Errorf("register: %w", err)
+	if found == "" {
+		found = DetectManager()
 	}
-	defer resp.Body.Close()
-	out, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if resp.StatusCode != http.StatusCreated {
-		return cfg, fmt.Errorf("register: %s: %s", resp.Status, protocol.Clean(string(out), maxLogText))
+	post := func(path string, body []byte) (int, []byte, error) {
+		req, err := http.NewRequest("POST", cfg.URL+path, bytes.NewReader(body))
+		if err != nil {
+			return 0, nil, err
+		}
+		req.Header.Set("Content-Type", "application/json")
+		identity.SignRequest(req, body, identity.KeyID(pub), priv, time.Now())
+		resp, err := client.Do(req)
+		if err != nil {
+			return 0, nil, err
+		}
+		defer resp.Body.Close()
+		out, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		return resp.StatusCode, out, nil
+	}
+	var out []byte
+	if asking {
+		if found == "" {
+			return cfg, errors.New("found no scheduler here: neither a Flux instance that answers nor Slurm's commands")
+		}
+		body, _ := json.Marshal(protocol.JoinRequest{Cluster: opt.Cluster, Manager: found, PublicKey: identity.EncodePublic(pub),
+			AgentVersion: Version, Capabilities: []string{"submit", "cancel"}, Allocations: opt.Allocations, Provisioner: opt.Provisioner})
+		wait := opt.Wait
+		if wait <= 0 {
+			wait = 30 * time.Minute
+		}
+		told := false
+		for deadline := time.Now().Add(wait); ; time.Sleep(3 * time.Second) {
+			code, got, err := post("/v1/agents/join", body)
+			if err != nil {
+				return cfg, fmt.Errorf("join: %w", err)
+			}
+			if code == http.StatusCreated {
+				out = got
+				break
+			}
+			if code != http.StatusAccepted {
+				return cfg, fmt.Errorf("join: %d: %s", code, protocol.Clean(string(got), maxLogText))
+			}
+			if !told && opt.Asked != nil {
+				opt.Asked(identity.KeyID(pub))
+			}
+			told = true
+			if time.Now().After(deadline) {
+				return cfg, fmt.Errorf("join: not approved after %s; run the same command again to keep waiting as the same agent", wait)
+			}
+		}
+	} else {
+		body, _ := json.Marshal(protocol.RegisterRequest{Token: opt.Token, AgentVersion: Version,
+			Capabilities: []string{"submit", "cancel"}, PublicKey: identity.EncodePublic(pub), Manager: found})
+		code, got, err := post("/v1/agents/register", body)
+		if err != nil {
+			return cfg, fmt.Errorf("register: %w", err)
+		}
+		if code != http.StatusCreated {
+			return cfg, fmt.Errorf("register: %d: %s", code, protocol.Clean(string(got), maxLogText))
+		}
+		out = got
 	}
 	var reg protocol.RegisterResponse
 	if err := json.Unmarshal(out, &reg); err != nil {
@@ -340,6 +519,17 @@ func Init(opt InitOptions) (Config, error) {
 	if opt.Cluster != "" && reg.Cluster != opt.Cluster {
 		return cfg, fmt.Errorf("register: the token was for cluster %q, not %q as expected; it is spent now, so ask for a new one", reg.Cluster, opt.Cluster)
 	}
+	// No principal was named here, so the one trusted is the owner who
+	// approved. That is trust on first use: the caller shows the key so the
+	// owner can see it is theirs.
+	if principal == nil {
+		if principal, err = identity.ParsePublic(reg.Principal); err != nil {
+			return cfg, errors.New("join: the control plane did not say whose key approved this agent; run again with --principal")
+		}
+	}
+	if opt.Trusted != nil {
+		opt.Trusted(identity.KeyID(principal))
+	}
 	cfg.Agent, cfg.Cluster, cfg.Manager = reg.Agent, reg.Cluster, protocol.Clean(reg.Manager, 64)
 	cfg.HeartbeatS = clampHeartbeat(reg.HeartbeatIntervalS)
 	for _, s := range reg.Scopes {
@@ -348,6 +538,8 @@ func Init(opt InitOptions) (Config, error) {
 	if err := identity.SavePrivate(keyPath(opt.Dir), priv); err != nil {
 		return cfg, err
 	}
+	_ = os.Remove(askingPath(opt.Dir))
+	cfg.EnrolledOn, _ = os.Hostname()
 	if err := writeJSON(configPath(opt.Dir), cfg, 0o600); err != nil {
 		return cfg, err
 	}
@@ -413,8 +605,24 @@ func Open(dir string, backend Backend, logger *log.Logger) (*Agent, error) {
 	if a.st.Statements == nil {
 		a.st.Statements = map[string]*used{}
 	}
-	if _, _, err := LoadPolicy(PolicyPath(dir)); err != nil {
+	policy, _, err := LoadPolicy(PolicyPath(dir))
+	if err != nil {
 		return nil, err
+	}
+	// A site agent is responsible for a cluster that exists. Creating
+	// resources is a provisioner's, and takes both locks: the owner enrolled
+	// it as one, and the site's policy says what it may create.
+	if p, ok := backend.(Provisioning); ok {
+		scoped := false
+		for _, s := range a.Config.Scopes {
+			scoped = scoped || s == protocol.ScopeProvision
+		}
+		if !scoped {
+			return nil, fmt.Errorf("this agent was not enrolled as a provisioner, so it may not create resources at %s (enroll one with `fluxq enroll --provisioner`)", p.Provisions())
+		}
+		if policy.Provision == nil {
+			return nil, fmt.Errorf("%s has no provision section, so this agent may create nothing at %s", PolicyPath(dir), p.Provisions())
+		}
 	}
 	return a, nil
 }
@@ -527,7 +735,22 @@ func (a *Agent) Step(wait time.Duration) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	a.sliceKnown, a.ownedKnown = in.SliceHash, in.OwnedHashes
+	a.sliceKnown, a.ownedKnown, a.subsystemsKnown = in.SliceHash, in.OwnedHashes, in.SubsystemHashes
+	a.preferencesKnown = in.PreferencesHash
+	if in.Ack > a.st.SendSeq && in.Ack-a.st.SendSeq <= maxSeqJump {
+		// The control plane has taken messages numbered past any this agent
+		// remembers sending: a state file from before, or another agent that
+		// ran on this directory. Numbered from where we are, everything we
+		// say would be dropped as a repeat, and was just now. So the count
+		// moves past what was taken, and what was just sent goes again under
+		// numbers that have not been used.
+		a.logf("the control plane has taken messages up to %d from this agent, which remembers sending %d: counting on from %d, and sending again the %d it just dropped", in.Ack, a.st.SendSeq, in.Ack, len(a.st.Outbox))
+		a.st.SendSeq = in.Ack
+		for i := range a.st.Outbox {
+			a.st.SendSeq++
+			a.st.Outbox[i].Seq = a.st.SendSeq
+		}
+	}
 	kept := a.st.Outbox[:0:0]
 	for _, e := range a.st.Outbox {
 		if e.Seq > in.Ack {
@@ -584,11 +807,32 @@ func (t httpPull) Exchange(out protocol.Batch, wait time.Duration) (protocol.Bat
 	if wait > 0 {
 		url += fmt.Sprintf("?wait=%d", int(wait/time.Second))
 	}
+	// A large site's resource graph is tens of megabytes of very repetitive
+	// JSON. Compressed it is well under one, which is what a login node's
+	// outbound link will carry in time. The signature covers what is sent.
+	zipped := len(body) > 64<<10
+	if zipped {
+		var buf bytes.Buffer
+		zw := gzip.NewWriter(&buf)
+		if _, err := zw.Write(body); err != nil {
+			return in, err
+		}
+		if err := zw.Close(); err != nil {
+			return in, err
+		}
+		if len(body) > 1<<20 {
+			a.logf("sync: sending %d KB (%d KB before compression)", buf.Len()>>10, len(body)>>10)
+		}
+		body = buf.Bytes()
+	}
 	req, err := http.NewRequest("POST", url, bytes.NewReader(body))
 	if err != nil {
 		return in, err
 	}
 	req.Header.Set("Content-Type", "application/json")
+	if zipped {
+		req.Header.Set("Content-Encoding", "gzip")
+	}
 	identity.SignRequest(req, body, a.keyID, a.key, a.now())
 	resp, err := a.HTTP.Do(req)
 	if err != nil {
@@ -619,38 +863,114 @@ func (a *Agent) heartbeat() (protocol.Heartbeat, error) {
 	if err != nil {
 		// Keep reporting on work even when the resource query fails; the
 		// control plane keeps the last graph it had.
-		a.logf("resources: %v", err)
-	} else {
+		// It is said when it starts and when it changes, not every beat.
+		if msg := err.Error(); msg != a.resourcesErr {
+			a.resourcesErr = msg
+			a.logf("resources: %v", err)
+		}
+	} else if a.resourcesErr != "" {
+		a.resourcesErr = ""
+		a.logf("resources: read again")
+	}
+	if err == nil && (g != a.sliceGraph || a.sliceHash == "") {
+		// (A backend that hands back the very graph it gave last time has
+		// nothing new to say, and is not encoded and hashed again.)
 		blob, err := json.Marshal(g)
 		if err != nil {
 			return hb, err
 		}
 		sum := sha256.Sum256(blob)
-		a.sliceHash, a.sliceJSON = hex.EncodeToString(sum[:]), blob
+		a.sliceHash, a.sliceJSON, a.sliceGraph = hex.EncodeToString(sum[:]), blob, g
+	}
+	if a.Price != nil {
+		price := *a.Price
+		hb.PricePerNodeHour = &price
 	}
 	hb.Slice = protocol.Slice{Format: "jgf", Hash: a.sliceHash}
 	if a.sliceHash != "" && a.sliceHash != a.sliceKnown {
 		hb.Slice.Graph = a.sliceJSON
 	}
+	hb.Subsystems = a.subsystemReport()
+	hb.Preferences = a.preferencesReport()
 	if p, _, err := LoadPolicy(PolicyPath(a.Dir)); err != nil {
 		a.logf("policy: %v", err)
 	} else {
 		hb.Limits = protocol.Limits{Accounts: p.Banks, QoS: p.Queues, MaxJobs: p.MaxActiveJobs}
+		// A backend that can hold fewer jobs than the policy allows says so.
+		if b, ok := a.Backend.(Bounded); ok {
+			if most, known := b.MostJobs(); known && most > 0 && most < hb.Limits.MaxJobs {
+				hb.Limits.MaxJobs = most
+			}
+		}
+		a.ownNames(p)
 	}
 	// How long a new job would wait here, for the control plane to weigh
 	// against other sites. No estimate is better than a wrong one: if the
 	// queue cannot be read, none is sent.
-	if qr, ok := a.Backend.(Queuer); ok {
+	if _, own := a.Estimator.(Scheduler); own {
+		// Nothing is estimated here. Where the scheduler can be asked when
+		// a job would start, its answers are passed on; where it cannot,
+		// nothing is said.
+		a.baseWait = nil
+		if asker, ok := a.Backend.(StartAsker); ok {
+			if a.queueRead.IsZero() || a.now().Sub(a.queueRead) >= min(5*time.Minute, 20*a.queueCost) {
+				a.askScheduler(asker)
+			}
+			hb.ETABuckets = a.sentWait
+		} else if planner, ok := a.Backend.(Planner); ok {
+			// The scheduler cannot be asked about a new job, but it says
+			// when it plans to start the jobs already waiting.
+			if a.queueRead.IsZero() || a.now().Sub(a.queueRead) >= min(5*time.Minute, 20*a.queueCost) {
+				a.readPlans(planner)
+			}
+			hb.ETABuckets = a.sentWait
+		} else {
+			a.sentWait = nil
+			if !a.saidWait {
+				a.saidWait = true
+				a.logf("wait estimate: none. This scheduler says nothing about when jobs will start")
+			}
+		}
+	} else if qr, ok := a.Backend.(Queuer); !ok {
+	} else if !a.queueRead.IsZero() && a.now().Sub(a.queueRead) < min(a.QueueEvery, 20*a.queueCost) {
+		// Reading the queue is costly here and it was read not long ago:
+		// the same estimate is sent again.
+		hb.ETABuckets = a.sentWait
+	} else {
+		began := time.Now()
 		if q, err := qr.Queue(); err != nil {
 			a.logf("queue: %v", err)
 		} else {
+			q.Default = a.ownQueue(q)
+			a.queueRead = a.now()
 			est := a.Estimator
 			if est == nil {
 				est = FCFS{}
 			}
 			a.baseWait = WaitBuckets(q)
-			a.sentWait = waitBuckets(q, est, a.st.WaitObs)
+			a.sentWait = a.baseWait
+			if _, plain := est.(FCFS); !plain {
+				a.sentWait = waitBuckets(q, est, a.st.WaitObs)
+			}
 			hb.ETABuckets = a.sentWait
+			a.queueCost = time.Since(began) // reading it and working it out
+			// Said once, and again when it changes: an agent with no
+			// estimate looks, from the control plane, like one never asked.
+			if none := len(a.sentWait) == 0; none != a.noWait || !a.saidWait {
+				a.noWait, a.saidWait = none, true
+				running, inDefault := 0, 0
+				for _, j := range q.Jobs {
+					if j.Running {
+						running++
+					}
+					if j.Queue == q.Default {
+						inDefault++
+					}
+				}
+				a.logf("wait estimate: %d sent. Site: %d nodes up, %d free; %d jobs running, %d waiting (up to %d are read). Queues: %d; default %q has %d nodes, %d free, %d of the jobs",
+					len(a.sentWait), q.Nodes, q.Free, running, len(q.Jobs)-running, maxQueueJobs, len(q.ByQueue), q.Default, q.ByQueue[q.Default].Nodes, q.ByQueue[q.Default].Free, inDefault)
+				a.logf("wait estimate: reading the queue took %s; it is read again after %s", a.queueCost.Round(10*time.Millisecond), min(a.QueueEvery, 20*a.queueCost).Round(time.Second))
+			}
 		}
 	}
 	a.reportOwned(&hb)
@@ -795,12 +1115,275 @@ func (a *Agent) active() int {
 // poll asks the scheduler about every job still open and queues an update for
 // each change.
 func (a *Agent) poll() {
-	for _, e := range a.st.Work {
+	// In the order of their keys, never the map's: the updates go out in
+	// the order they are queued, and the control plane's record of a site
+	// depends on the order it hears of jobs starting.
+	keys := make([]string, 0, len(a.st.Work))
+	for k := range a.st.Work {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		e := a.st.Work[k]
 		if e.over() || e.Native == "" {
 			continue
 		}
 		a.refresh(e)
+		a.returnIfStuck(e)
 	}
+}
+
+// askScheduler asks the site's scheduler when a job of each size and time
+// limit would start if it were submitted now, and keeps the answers to
+// report. Sizes it gives no answer for are left out.
+func (a *Agent) askScheduler(asker StartAsker) {
+	began := time.Now()
+	g, err := a.Backend.Resources(a.Config.Cluster)
+	if err != nil {
+		return // already logged by the heartbeat
+	}
+	nodes := 0
+	for _, v := range g.Graph.Nodes {
+		if v.Metadata.Type == "node" {
+			nodes++
+		}
+	}
+	var out []protocol.ETABucket
+	var firstErr error
+	now := a.now()
+	for _, limit := range waitLimits {
+		for _, n := range waitShapes(nodes) {
+			at, known, err := asker.WouldStart(n, limit, a.SiteQueue, a.SiteBank)
+			if err != nil && firstErr == nil {
+				firstErr = err
+			}
+			if known {
+				out = append(out, protocol.ETABucket{Nodes: n, WalltimeS: limit, EstWaitS: min(max(int(at.Sub(now)/time.Second), 0), maxWaitS)})
+			}
+		}
+	}
+	a.sentWait, a.queueRead, a.queueCost = out, now, time.Since(began)
+	if none := len(out) == 0; none != a.noWait || !a.saidWait {
+		a.noWait, a.saidWait = none, true
+		a.logf("wait estimate: the scheduler answered for %d job shapes of %d asked (in %s; asked again after %s)", len(out),
+			len(waitLimits)*len(waitShapes(nodes)), a.queueCost.Round(10*time.Millisecond), min(5*time.Minute, 20*a.queueCost).Round(time.Second))
+		if firstErr != nil {
+			a.logf("wait estimate: %v", firstErr)
+		}
+	}
+}
+
+// attachOutput puts the end of a finished job's output on the update that
+// says it ended, where the site's policy lets output leave (send_output).
+func (a *Agent) attachOutput(be Backend, e *entry, up *protocol.Update) {
+	reader, ok := be.(Outputter)
+	if !ok {
+		return
+	}
+	// Each way this ends is in the log: whoever asks why a job's output did
+	// not arrive can read which of them it was.
+	key := workKey(e.Work, e.Attempt)
+	p, _, err := LoadPolicy(PolicyPath(a.Dir))
+	if err != nil {
+		a.logf("output of %s (%s) stays here: %s could not be read: %v", key, e.Native, PolicyPath(a.Dir), err)
+		return
+	}
+	if !p.SendOutput {
+		return // output stays at the site unless its policy says otherwise
+	}
+	out, cut, err := reader.Output(e.Native, MaxOutput)
+	if err != nil {
+		a.logf("output of %s (%s): %v", key, e.Native, err)
+		return
+	}
+	up.Output, up.OutputCut = protocol.CleanOutput(string(out), MaxOutput), cut
+	if up.Output == "" {
+		a.logf("output of %s (%s): the scheduler gave none, so none is sent", key, e.Native)
+		return
+	}
+	a.logf("output of %s (%s): its last %d bytes are sent with the news that it ended", key, e.Native, len(up.Output))
+}
+
+// ownNames takes from policy the queue and bank for a job that names none,
+// and says so when they change.
+func (a *Agent) ownNames(p Policy) {
+	queue, bank := p.Own()
+	if queue == a.SiteQueue && bank == a.SiteBank {
+		return
+	}
+	a.SiteQueue, a.SiteBank = queue, bank
+	a.queueRead = time.Time{} // the wait is to be read again, for the new queue
+	a.logf("a job that names no queue or bank is put in queue %q, bank %q (the first of each list in policy.json; empty: the scheduler's default)", queue, bank)
+}
+
+// ownQueue is the queue a job that names none goes in at this site: the one
+// the site chose in its options, if the scheduler has it, and the
+// scheduler's default otherwise.
+func (a *Agent) ownQueue(site QueueState) string {
+	if _, ok := site.ByQueue[a.SiteQueue]; ok && a.SiteQueue != "" {
+		return a.SiteQueue
+	}
+	return site.Default
+}
+
+// withSiteDefaults returns the jobspec with the site's queue and bank set
+// where the job names none. Nothing else is touched.
+func withSiteDefaults(signed []byte, queue, bank string) ([]byte, error) {
+	if queue == "" && bank == "" {
+		return signed, nil
+	}
+	var doc map[string]json.RawMessage
+	if err := json.Unmarshal(signed, &doc); err != nil {
+		return nil, err
+	}
+	attrs := map[string]json.RawMessage{}
+	if raw, ok := doc["attributes"]; ok && string(raw) != "null" {
+		if err := json.Unmarshal(raw, &attrs); err != nil {
+			return nil, fmt.Errorf("attributes: %w", err)
+		}
+	}
+	system := map[string]json.RawMessage{}
+	if raw, ok := attrs["system"]; ok && string(raw) != "null" {
+		if err := json.Unmarshal(raw, &system); err != nil {
+			return nil, fmt.Errorf("attributes.system: %w", err)
+		}
+	}
+	changed := false
+	for key, value := range map[string]string{"queue": queue, "bank": bank} {
+		if _, named := system[key]; value != "" && !named {
+			system[key], _ = json.Marshal(value)
+			changed = true
+		}
+	}
+	if !changed {
+		return signed, nil
+	}
+	attrs["system"], _ = json.Marshal(system)
+	doc["attributes"], _ = json.Marshal(attrs)
+	return json.Marshal(doc)
+}
+
+// SiteVariable is set in the environment of every job the agent starts, to
+// the name the site is enrolled with. A job that may run at any of several
+// sites is the same command at each, and this is how it finds what is there
+// for that site alone: a program built for it, say, in a directory named for
+// it on a filesystem other sites see too.
+const SiteVariable = "FLUXQ_CLUSTER"
+
+// withSiteName returns the jobspec with SiteVariable set in the job's
+// environment, over a value the job gives it. Nothing else is touched.
+func withSiteName(signed []byte, cluster string) ([]byte, error) {
+	if cluster == "" {
+		return signed, nil
+	}
+	var doc map[string]json.RawMessage
+	if err := json.Unmarshal(signed, &doc); err != nil {
+		return nil, err
+	}
+	attrs := map[string]json.RawMessage{}
+	if raw, ok := doc["attributes"]; ok && string(raw) != "null" {
+		if err := json.Unmarshal(raw, &attrs); err != nil {
+			return nil, fmt.Errorf("attributes: %w", err)
+		}
+	}
+	system := map[string]json.RawMessage{}
+	if raw, ok := attrs["system"]; ok && string(raw) != "null" {
+		if err := json.Unmarshal(raw, &system); err != nil {
+			return nil, fmt.Errorf("attributes.system: %w", err)
+		}
+	}
+	env := map[string]json.RawMessage{}
+	if raw, ok := system["environment"]; ok && string(raw) != "null" {
+		if err := json.Unmarshal(raw, &env); err != nil {
+			return nil, errors.New("attributes.system.environment must be an object")
+		}
+	}
+	env[SiteVariable], _ = json.Marshal(cluster)
+	system["environment"], _ = json.Marshal(env)
+	attrs["system"], _ = json.Marshal(system)
+	doc["attributes"], _ = json.Marshal(attrs)
+	return json.Marshal(doc)
+}
+
+// readPlans reads the start times the site's scheduler has planned for
+// waiting jobs and keeps, for each queue and job size, how long it plans to
+// make such jobs wait.
+func (a *Agent) readPlans(planner Planner) {
+	began := time.Now()
+	plans, waiting, site, err := planner.PlannedStarts()
+	if err != nil {
+		a.logf("planned starts: %v", err)
+		return
+	}
+	now := a.now()
+	site.Default = a.ownQueue(site)
+	a.sentWait, a.queueRead, a.queueCost = plannedBuckets(plans, site, now), now, time.Since(began)
+	if none := len(a.sentWait) == 0; none != a.noWait || !a.saidWait {
+		a.noWait, a.saidWait = none, true
+		a.logf("wait estimate: the scheduler has planned a start for %d of %d waiting jobs; the wait reported for a new job is the median it plans for waiting jobs of that size and queue (read in %s; again after %s)",
+			len(plans), waiting, a.queueCost.Round(10*time.Millisecond), min(5*time.Minute, 20*a.queueCost).Round(time.Second))
+		if w, ok := waitFor(a.sentWait, 1, "", 0); ok {
+			a.logf("wait estimate: one node, default queue %q: %s", site.Default, (time.Duration(w) * time.Second).String())
+		}
+	}
+}
+
+// returnIfStuck takes a job out of the shared queue when it has waited there
+// past the site's limit, so it can be handed back. The scheduler is asked to
+// remove it and then asked what became of it: only a job it confirms gone is
+// reported as returned. One that started in the meantime is left to run.
+func (a *Agent) returnIfStuck(e *entry) {
+	if a.ReturnAfter <= 0 || e.Alloc != "" || e.State != protocol.WorkPending || e.QueuedAt == nil {
+		return
+	}
+	waited := a.now().Sub(*e.QueuedAt)
+	if waited <= a.ReturnAfter {
+		return
+	}
+	be := a.backendFor(e)
+	if be == nil {
+		return
+	}
+	if err := be.Cancel(e.Native); err != nil {
+		a.logf("return %s (%s): %v", workKey(e.Work, e.Attempt), e.Native, err)
+		return // asked again on the next pull
+	}
+	e.Returning = true
+	a.logf("RETURN %s (%s): not started after %s (limit %s)", workKey(e.Work, e.Attempt), e.Native,
+		waited.Round(time.Second), a.ReturnAfter)
+	a.refresh(e)
+}
+
+// restart starts a failed job again at this site, as a new job in the same
+// attempt, and reports that. It spends one of the starts the job's signature
+// allows here, and records the intent before it submits, as an offer does.
+func (a *Agent) restart(e *entry, be Backend, st JobStatus, why string) bool {
+	u := a.st.Statements[e.Statement]
+	if u == nil || len(e.Rendered) == 0 || u.Max <= 0 || len(u.Attempts) >= u.Max {
+		return false
+	}
+	failed := e.Native
+	u.Attempts = append(u.Attempts, -(e.Restarts + 1))
+	if err := a.save(); err != nil {
+		u.Attempts = u.Attempts[:len(u.Attempts)-1]
+		return false
+	}
+	id, err := be.Submit(e.Rendered)
+	if err != nil {
+		a.logf("restart %s: %v", workKey(e.Work, e.Attempt), err)
+		return false
+	}
+	now := a.now().UTC()
+	e.Restarts++
+	e.Native, e.State, e.QueuedAt, e.Returning = id, protocol.WorkPending, &now, false
+	detail := fmt.Sprintf("started again at the site as %s (start %d of %d here)", id, len(u.Attempts), u.Max)
+	if why != "" {
+		detail += ": " + why
+	}
+	a.logf("RESTART %s: %s failed (%s); %s", workKey(e.Work, e.Attempt), failed, st.Cause, detail)
+	a.send(protocol.TypeUpdate, protocol.Update{Work: e.Work, Attempt: e.Attempt, State: protocol.WorkPending,
+		Native: id, Detail: detail, Cause: st.Cause, Restart: e.Restarts, At: now})
+	return true
 }
 
 func (a *Agent) refresh(e *entry) {
@@ -814,13 +1397,91 @@ func (a *Agent) refresh(e *entry) {
 		return
 	}
 	if st.State == e.State {
+		// Still waiting: say so again only when the start time the
+		// scheduler has planned for it appears, goes, or moves by a minute.
+		if st.State == protocol.WorkPending && e.Alloc == "" && startMoved(e.ExpectedStart, st.StartAt) {
+			e.ExpectedStart = st.StartAt
+			a.send(protocol.TypeUpdate, protocol.Update{Work: e.Work, Attempt: e.Attempt, State: st.State,
+				Native: e.Native, ExpectedStart: st.StartAt, At: a.now().UTC()})
+		}
 		return
 	}
-	a.observeWait(e, st.State)
-	e.State = st.State
-	a.send(protocol.TypeUpdate, protocol.Update{Work: e.Work, Attempt: e.Attempt, State: st.State,
-		Native: e.Native, Exit: st.Exit, Detail: st.Detail, At: a.now().UTC()})
-	a.logf("work %s (%s) -> %s", workKey(e.Work, e.Attempt), e.Native, st.State)
+	e.ExpectedStart = nil
+	up := protocol.Update{Work: e.Work, Attempt: e.Attempt, State: st.State,
+		Native: e.Native, Exit: st.Exit, Detail: st.Detail, At: a.now().UTC()}
+	switch {
+	case e.Returning && st.State == protocol.WorkCancelled:
+		// We removed it ourselves, unstarted, and the scheduler agrees.
+		up.State, up.Exit = protocol.WorkReturned, nil
+		if e.TakenBack != "" {
+			up.Detail = "taken back unstarted by the control plane: " + e.TakenBack
+			up.RetryAfterS = min(max(e.TakenBackRetryS, 60), 3600)
+		} else {
+			up.Detail = fmt.Sprintf("not started within %s at this site", a.ReturnAfter)
+			up.RetryAfterS = min(max(int(a.ReturnAfter/time.Second), 60), 3600)
+		}
+	case st.State == protocol.WorkReturned:
+		// The backend gave it back itself: what the job needed never came.
+		up.Exit, up.RetryAfterS = nil, min(max(st.RetryAfterS, 0), 86400)
+	default:
+		e.Returning = false // it started, or ended some other way
+		if e.Alloc == "" {
+			up.WaitedS = st.WaitedS // the scheduler's own record of its wait in the queue
+		}
+		if st.State == protocol.WorkCancelled {
+			// Not by us: a cancel the control plane asked for, or our own
+			// hand-back, is answered where it is done. Someone cancelled it
+			// here, and who decides what happens to the job next.
+			up.By = st.CancelledBy
+			a.logf("CANCELLED AT THE SITE %s (%s): by %s %s", workKey(e.Work, e.Attempt), e.Native,
+				map[string]string{protocol.ByOwner: "this account", protocol.ByOther: "someone else", "": "(the scheduler does not say whom)"}[st.CancelledBy], st.Detail)
+		}
+	}
+	if up.State == protocol.WorkFailed && e.Alloc == "" {
+		// The site says what should happen next: it alone can tell a
+		// program that exited badly from a node that died under it.
+		decide := a.OnFailure
+		if decide == nil {
+			decide = DefaultOnFailure
+		}
+		started := 1
+		if u := a.st.Statements[e.Statement]; u != nil {
+			started = max(len(u.Attempts), 1)
+		}
+		next, why := decide(Failure{Status: st, Started: started})
+		up.Cause = st.Cause
+		if next == protocol.NextHere {
+			// Nothing about this needs the control plane to choose: the
+			// remedy is here. Start it again and say so. If that cannot be
+			// done (the signature's starts are used up, or the job cannot
+			// be submitted) the job is to go somewhere else.
+			if a.restart(e, be, st, why) {
+				return
+			}
+			next, why = protocol.NextElsewhere, strings.TrimPrefix(why+"; it could not be started here again", "; ")
+		}
+		switch next {
+		case protocol.NextElsewhere:
+			up.Next = next
+			if why != "" {
+				up.Detail = strings.TrimPrefix(up.Detail+"; "+why, "; ")
+			}
+			a.logf("FAILED %s (%s): advising %s: %s", workKey(e.Work, e.Attempt), e.Native, next, why)
+		}
+	}
+	if up.State == protocol.WorkCompleted || up.State == protocol.WorkFailed {
+		a.attachOutput(be, e, &up)
+	}
+	a.observeWait(e, up.State)
+	e.State = up.State
+	if e.State != protocol.WorkPending {
+		e.QueuedAt = nil
+	}
+	if e.over() {
+		e.Rendered = nil // nothing is left that could be started again
+	}
+	a.send(protocol.TypeUpdate, up)
+	a.logf("work %s (%s) -> %s", workKey(e.Work, e.Attempt), e.Native, up.State)
 }
 
 // observeWait notes how long one of our jobs really waited, the first time
@@ -832,7 +1493,7 @@ func (a *Agent) observeWait(e *entry, next string) {
 	}
 	predicted, submitted := *e.PredictedS, *e.SubmittedAt
 	e.PredictedS, e.SubmittedAt = nil, nil
-	if next == protocol.WorkCancelled {
+	if next == protocol.WorkCancelled || next == protocol.WorkReturned {
 		return // it never started; nothing was learned
 	}
 	actual := int(a.now().Sub(submitted) / time.Second)
@@ -861,6 +1522,13 @@ func (a *Agent) handle(env protocol.Envelope) {
 			return
 		}
 		a.cancel(c)
+	case protocol.TypeWithdraw:
+		var c protocol.Withdraw
+		if err := json.Unmarshal(env.Body, &c); err != nil {
+			a.logf("withdraw seq %d does not parse: %v", env.Seq, err)
+			return
+		}
+		a.withdraw(c)
 	default:
 		a.logf("ignoring message type %q (seq %d)", protocol.Clean(string(env.Type), 64), env.Seq)
 	}
@@ -930,6 +1598,7 @@ func (a *Agent) offer(o protocol.Offer) {
 		a.logf("policy: %v", err)
 		return
 	}
+	a.ownNames(policy)
 	stmt, err := o.Signed.Verify(trusted, now)
 	if err != nil {
 		a.reject(o, protocol.Reason{Code: protocol.CodeUntrusted, Detail: err.Error()})
@@ -965,14 +1634,17 @@ func (a *Agent) offer(o protocol.Offer) {
 	// The job is signed by someone this site trusts and is inside its
 	// policy. Only now is the site's own judgement asked, and all it can say
 	// is "not now".
-	nodes := 0
+	nodes, queue, limitS := 0, "", 0
 	if js, err := parseStrict(stmt.Jobspec); err == nil {
-		nodes = js.Nodes()
+		nodes, queue, limitS = js.Nodes(), js.Queue(), int(js.Duration()/time.Second)
+		if queue == "" && into == nil {
+			queue = a.SiteQueue // where this site will put it
+		}
 		if a.Decider != nil {
 			f := OfferFacts{Work: o.Work, Principal: stmt.Principal, Target: o.Target, Nodes: nodes,
 				CoresPerNode: js.CoresPerNode(), GPUsPerNode: js.GPUsPerNode(),
 				DurationS: int(js.Duration() / time.Second), Active: a.active()}
-			f.EstWaitS, f.WaitKnown = waitFor(a.sentWait, nodes)
+			f.EstWaitS, f.WaitKnown = waitFor(a.sentWait, nodes, queue, limitS)
 			if d := a.Decider.Offer(f); !d.Accept {
 				detail := protocol.Clean(d.Detail, 300)
 				if detail == "" {
@@ -984,7 +1656,22 @@ func (a *Agent) offer(o protocol.Offer) {
 			}
 		}
 	}
-	native, err := backend.Render(stmt.Jobspec, o.Work, o.Attempt)
+	// Into the shared queue, the site names the queue and bank for a job
+	// that names none. What the user signed is not changed in any other way.
+	spec := stmt.Jobspec
+	if into == nil {
+		if spec, err = withSiteDefaults(spec, a.SiteQueue, a.SiteBank); err != nil {
+			a.reject(o, protocol.Reason{Code: protocol.CodeUnsupported, Detail: "cannot render: " + err.Error()})
+			return
+		}
+	}
+	// The job is told which site it is at (SiteVariable): in an allocation
+	// too, which is the same machines.
+	if spec, err = withSiteName(spec, a.Config.Cluster); err != nil {
+		a.reject(o, protocol.Reason{Code: protocol.CodeUnsupported, Detail: "cannot render: " + err.Error()})
+		return
+	}
+	native, err := backend.Render(spec, o.Work, o.Attempt)
 	if err != nil {
 		a.reject(o, protocol.Reason{Code: protocol.CodeUnsupported, Detail: "cannot render: " + err.Error()})
 		return
@@ -992,8 +1679,9 @@ func (a *Agent) offer(o protocol.Offer) {
 	// Spend the attempt and note the intent BEFORE submitting, so a crash
 	// can never leave a submitted job that we would submit again.
 	u.Attempts = append(u.Attempts, o.Attempt)
+	u.Max = stmt.MaxAttempts
 	a.st.Statements[stmt.ID] = u
-	e := &entry{Work: o.Work, Attempt: o.Attempt, Statement: stmt.ID, State: "submitting"}
+	e := &entry{Work: o.Work, Attempt: o.Attempt, Statement: stmt.ID, State: "submitting", Rendered: native}
 	if into != nil {
 		e.Alloc = into.Name
 	}
@@ -1004,14 +1692,32 @@ func (a *Agent) offer(o protocol.Offer) {
 		return
 	}
 	id, err := backend.Submit(native)
+	var full *NoRoom
+	if errors.As(err, &full) {
+		// Nothing was submitted, so there is nothing a crash could run
+		// twice: the attempt is given back, and the same offer may come
+		// again when there is room.
+		u.Attempts = u.Attempts[:len(u.Attempts)-1]
+		delete(a.st.Work, key)
+		if err := a.save(); err != nil {
+			a.logf("state: %v", err)
+		}
+		a.reject(o, protocol.Reason{Code: protocol.CodeOverLimit, Detail: protocol.Clean(full.Detail, 300),
+			RetryAfterS: min(max(full.RetryAfterS, 0), 86400)})
+		return
+	}
 	if err != nil {
 		e.State = protocol.WorkFailed
 		a.reject(o, protocol.Reason{Code: protocol.CodeInternal, Detail: err.Error()})
 		return
 	}
 	e.Native, e.State = id, protocol.WorkPending
+	if into == nil {
+		at := now
+		e.QueuedAt = &at
+	}
 	if into == nil && nodes > 0 {
-		if predicted, known := waitFor(a.baseWait, nodes); known {
+		if predicted, known := waitFor(a.baseWait, nodes, queue, limitS); known {
 			at := now
 			e.Nodes, e.SubmittedAt, e.PredictedS = nodes, &at, &predicted
 		}
@@ -1050,6 +1756,45 @@ func (a *Agent) cancel(c protocol.Cancel) {
 	a.refresh(e)
 }
 
+// withdraw gives back a job the control plane asks for, if it is still
+// waiting in the shared queue: it is taken out of the queue and reported as
+// returned, exactly as one this agent hands back itself (returnIfStuck). A
+// job that has started is not touched, nor one in an allocation, nor one
+// this agent does not know: taking work back must never stop work.
+func (a *Agent) withdraw(c protocol.Withdraw) {
+	if !validWork(c.Work, c.Attempt) {
+		a.logf("dropping a withdraw whose work id is not valid: %q", protocol.Clean(c.Work, 64))
+		return
+	}
+	key := workKey(c.Work, c.Attempt)
+	e, ok := a.st.Work[key]
+	if !ok || e.over() || e.Native == "" || e.Alloc != "" || e.Returning {
+		return
+	}
+	// The scheduler is asked first: what this agent last heard of the job
+	// is as old as its last look, and the job may have started since.
+	a.refresh(e)
+	if e.over() || e.State != protocol.WorkPending {
+		a.logf("withdraw %s (%s): left where it is, it is %s", key, e.Native, e.State)
+		return
+	}
+	be := a.backendFor(e)
+	if be == nil {
+		return
+	}
+	if err := be.Cancel(e.Native); err != nil {
+		a.logf("withdraw %s (%s): %v", key, e.Native, err)
+		return // the control plane asks again if it still wants it back
+	}
+	e.Returning = true
+	e.TakenBack, e.TakenBackRetryS = protocol.Clean(c.Reason, maxLogText), c.RetryAfterS
+	if e.TakenBack == "" {
+		e.TakenBack = "to be placed elsewhere"
+	}
+	a.logf("WITHDRAW %s (%s): %s", key, e.Native, e.TakenBack)
+	a.refresh(e)
+}
+
 // prune forgets finished work the control plane has heard about, and
 // statements that can no longer verify anyway.
 func (a *Agent) prune() {
@@ -1076,4 +1821,14 @@ func (a *Agent) prune() {
 // in the shared queue, oldest first.
 func (a *Agent) WaitObservations() []WaitObservation {
 	return append([]WaitObservation(nil), a.st.WaitObs...)
+}
+
+// startMoved reports whether a scheduler's planned start time differs enough
+// from the one last reported to be worth saying again.
+func startMoved(old, now *time.Time) bool {
+	if old == nil || now == nil {
+		return old != now
+	}
+	d := now.Sub(*old)
+	return d >= time.Minute || d <= -time.Minute
 }

@@ -244,3 +244,26 @@ func TestStateSurvivesARestart(t *testing.T) {
 		t.Error("the audit trail must be durable")
 	}
 }
+
+// An enrollment that leaves the scheduler to the agent takes the one the
+// agent found, and spends nothing when the agent found none.
+func TestRegisterWithTheSchedulerLeftToTheAgent(t *testing.T) {
+	l := New(NewMemory(), Config{})
+	secret, _, err := l.Enroll(EnrollRequest{Cluster: "site", Manager: protocol.ManagerAuto}, "owner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub, _, _ := identity.GenerateKey()
+	if _, err := l.Register(protocol.RegisterRequest{Token: secret, PublicKey: identity.EncodePublic(pub)}, pub); err == nil {
+		t.Fatal("registered with no scheduler named by anyone")
+	}
+	reg, err := l.Register(protocol.RegisterRequest{Token: secret, PublicKey: identity.EncodePublic(pub), Manager: "slurm"}, pub)
+	if err != nil || reg.Manager != "slurm" {
+		t.Fatalf("the token should still work, and the site be slurm: %v %+v", err, reg)
+	}
+	// Where the owner named one, what the agent found does not count.
+	secret, _, _ = l.Enroll(EnrollRequest{Cluster: "other", Manager: "flux"}, "owner")
+	if reg, err = l.Register(protocol.RegisterRequest{Token: secret, PublicKey: identity.EncodePublic(pub), Manager: "slurm"}, pub); err != nil || reg.Manager != "flux" {
+		t.Fatalf("%v %+v", err, reg)
+	}
+}

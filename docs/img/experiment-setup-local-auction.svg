@@ -1,0 +1,102 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1190 656" width="1190" height="656">
+<defs><marker id="a257de0" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 1 L9 5 L0 9 z" fill="#257de0"/></marker><marker id="a6a4ce2" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 1 L9 5 L0 9 z" fill="#6a4ce2"/></marker><marker id="a666666" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 1 L9 5 L0 9 z" fill="#666666"/></marker><marker id="ab9c0c8" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 1 L9 5 L0 9 z" fill="#b9c0c8"/></marker><marker id="ac9820a" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 1 L9 5 L0 9 z" fill="#c9820a"/></marker></defs>
+<rect width="1190" height="656" fill="#ffffff"/>
+<text x="83" y="176" font-family="Helvetica, Arial, sans-serif" font-size="14" fill="#1a1a1a" text-anchor="middle" font-weight="bold">User</text>
+<text x="83" y="194" font-family="Helvetica, Arial, sans-serif" font-size="12" fill="#666666" text-anchor="middle" font-weight="normal">prompt</text>
+<path d="M 83 204 L 83 226" fill="none" stroke="#c9820a" stroke-width="1.6"/>
+<path d="M 83.0 234.0 L 79.0 225.0 L 87.0 225.0 z" fill="#c9820a"/>
+<text x="83" y="370" font-family="Helvetica, Arial, sans-serif" font-size="12" fill="#666666" text-anchor="middle" font-weight="normal">build, then run</text>
+<text x="185" y="311" font-family="Helvetica, Arial, sans-serif" font-size="12" fill="#666666" text-anchor="middle" font-weight="normal">ranked sites</text>
+<rect x="38" y="406" width="7" height="10" rx="1.5" fill="#6a4ce2"/>
+<text x="51" y="415" font-family="Helvetica, Arial, sans-serif" font-size="12" fill="#666666" text-anchor="start" font-weight="normal">price and wait limits</text>
+<rect x="230" y="150" width="410" height="340" rx="22" fill="#f5f8fc" stroke="#c9d6e6" stroke-width="1.5"/>
+<text x="252" y="180" font-family="Helvetica, Arial, sans-serif" font-size="14" fill="#1a1a1a" text-anchor="start" font-weight="bold">Control plane</text>
+<path d="M 120 320 L 250 320" fill="none" stroke="#257de0" stroke-width="1.8" marker-end="url(#a257de0)"/>
+<text x="285" y="243" font-family="Helvetica, Arial, sans-serif" font-size="12.5" fill="#1a1a1a" text-anchor="middle" font-weight="bold">queue</text>
+<rect x="253" y="254" width="64" height="20" rx="10" fill="#ffffff" stroke="#257de0" stroke-width="1.5"/><path d="M 259 264 l 5 -5 l 5 5 l -5 5 z" fill="#c9820a"/><circle cx="281" cy="264" r="2.6" fill="#257de0"/><circle cx="289" cy="264" r="2.6" fill="#257de0"/><rect x="304" y="259" width="7" height="10" rx="1.5" fill="#6a4ce2"/>
+<rect x="253" y="282" width="64" height="20" rx="10" fill="#ffffff" stroke="#257de0" stroke-width="1.5"/><path d="M 259 292 l 5 -5 l 5 5 l -5 5 z" fill="#c9820a"/><circle cx="273" cy="292" r="2.6" fill="#257de0"/><circle cx="281" cy="292" r="2.6" fill="#257de0"/><circle cx="289" cy="292" r="2.6" fill="#257de0"/><circle cx="297" cy="292" r="2.6" fill="#257de0"/><rect x="304" y="287" width="7" height="10" rx="1.5" fill="#6a4ce2"/>
+<rect x="253" y="310" width="64" height="20" rx="10" fill="#ffffff" stroke="#257de0" stroke-width="1.5"/><path d="M 259 320 l 5 -5 l 5 5 l -5 5 z" fill="#c9820a"/><circle cx="285" cy="320" r="2.6" fill="#257de0"/><rect x="304" y="315" width="7" height="10" rx="1.5" fill="#6a4ce2"/>
+<rect x="253" y="338" width="64" height="20" rx="10" fill="#ffffff" stroke="#257de0" stroke-width="1.5"/><path d="M 259 348 l 5 -5 l 5 5 l -5 5 z" fill="#c9820a"/><circle cx="273" cy="348" r="2.6" fill="#257de0"/><circle cx="281" cy="348" r="2.6" fill="#257de0"/><circle cx="289" cy="348" r="2.6" fill="#257de0"/><circle cx="297" cy="348" r="2.6" fill="#257de0"/><rect x="304" y="343" width="7" height="10" rx="1.5" fill="#6a4ce2"/>
+<rect x="253" y="366" width="64" height="20" rx="10" fill="#ffffff" stroke="#257de0" stroke-width="1.5"/><path d="M 259 376 l 5 -5 l 5 5 l -5 5 z" fill="#c9820a"/><circle cx="281" cy="376" r="2.6" fill="#257de0"/><circle cx="289" cy="376" r="2.6" fill="#257de0"/><rect x="304" y="371" width="7" height="10" rx="1.5" fill="#6a4ce2"/>
+<path d="M 320 320 L 383 320" fill="none" stroke="#257de0" stroke-width="1.8" marker-end="url(#a257de0)"/>
+<path d="M 477 320 L 532 320" fill="none" stroke="#257de0" stroke-width="1.8" marker-end="url(#a257de0)"/>
+<polygon points="386,320 408,281 452,281 474,320 452,359 408,359" fill="#efeafd" stroke="#6a4ce2" stroke-width="2" stroke-linejoin="round"/>
+<text x="430" y="317" font-family="Helvetica, Arial, sans-serif" font-size="13.5" fill="#1a1a1a" text-anchor="middle" font-weight="bold">hold</text>
+<text x="430" y="333" font-family="Helvetica, Arial, sans-serif" font-size="11.5" fill="#666666" text-anchor="middle" font-weight="normal">auction</text>
+<path d="M 410 279 C 396 236, 350 222, 322 247" fill="none" stroke="#6a4ce2" stroke-width="1.5" stroke-dasharray="5 3"/>
+<path d="M 318.0 251.0 L 321.9 242.0 L 327.4 248.0 z" fill="#6a4ce2"/>
+<text x="352" y="221" font-family="Helvetica, Arial, sans-serif" font-size="11.5" fill="#666666" text-anchor="middle" font-weight="normal">kept</text>
+<path d="M 430 361 L 430 528" fill="none" stroke="#6a4ce2" stroke-width="1.8"/>
+<circle cx="430" cy="490" r="6" fill="#ffffff" stroke="#6a4ce2" stroke-width="2"/>
+<rect x="310" y="528" width="240" height="66" rx="12" fill="#ffffff" stroke="#6a4ce2" stroke-width="1.6" stroke-dasharray="6 4"/>
+<text x="430" y="553" font-family="Helvetica, Arial, sans-serif" font-size="13.5" fill="#1a1a1a" text-anchor="middle" font-weight="bold">Rule under test</text>
+<text x="430" y="573" font-family="Helvetica, Arial, sans-serif" font-size="12" fill="#666666" text-anchor="middle" font-weight="normal">separate process, gRPC</text>
+<circle cx="565" cy="320" r="31" fill="#ffffff" stroke="#257de0" stroke-width="2" stroke-dasharray="5 4"/>
+<path d="M 549 320 C 562 320, 566 307, 581 307" fill="none" stroke="#257de0" stroke-width="1.4"/>
+<path d="M 549 320 C 562 320, 566 313.5, 581 313.5" fill="none" stroke="#257de0" stroke-width="1.4"/>
+<path d="M 549 320 C 562 320, 566 320, 581 320" fill="none" stroke="#257de0" stroke-width="1.4"/>
+<path d="M 549 320 C 562 320, 566 326.5, 581 326.5" fill="none" stroke="#257de0" stroke-width="1.4"/>
+<path d="M 549 320 C 562 320, 566 333, 581 333" fill="none" stroke="#257de0" stroke-width="1.4"/>
+<text x="590" y="268" font-family="Helvetica, Arial, sans-serif" font-size="13.5" fill="#1a1a1a" text-anchor="end" font-weight="bold">route</text>
+<text x="565" y="372" font-family="Helvetica, Arial, sans-serif" font-size="12" fill="#666666" text-anchor="middle" font-weight="normal">by the stated ranking</text>
+<text x="700" y="124" font-family="Helvetica, Arial, sans-serif" font-size="12" fill="#666666" text-anchor="end" font-weight="normal">wait, price, free nodes</text>
+<path d="M 714 146 C 686 152, 640 200, 595 286" fill="none" stroke="#666666" stroke-width="1.4" stroke-dasharray="5 3"/>
+<path d="M 590.0 295.0 L 590.6 285.1 L 597.8 288.9 z" fill="#666666"/>
+<path d="M 714 146 C 610 128, 480 190, 458 272" fill="none" stroke="#6a4ce2" stroke-width="1.5" stroke-dasharray="5 3"/>
+<path d="M 456.0 279.0 L 454.4 269.3 L 462.3 271.4 z" fill="#6a4ce2"/>
+<rect x="51" y="296" width="64" height="20" rx="10" fill="#ffffff" stroke="#257de0" stroke-width="1.5"/><path d="M 57 306 l 5 -5 l 5 5 l -5 5 z" fill="#c9820a"/><circle cx="79" cy="306" r="2.6" fill="#ffffff" stroke="#257de0" stroke-width="1.3"/><circle cx="87" cy="306" r="2.6" fill="#ffffff" stroke="#257de0" stroke-width="1.3"/><rect x="102" y="301" width="7" height="10" rx="1.5" fill="#6a4ce2"/>
+<rect x="51" y="324" width="64" height="20" rx="10" fill="#ffffff" stroke="#257de0" stroke-width="1.5"/><path d="M 57 334 l 5 -5 l 5 5 l -5 5 z" fill="#c9820a"/><circle cx="79" cy="334" r="2.6" fill="#257de0"/><circle cx="87" cy="334" r="2.6" fill="#257de0"/><rect x="102" y="329" width="7" height="10" rx="1.5" fill="#6a4ce2"/>
+<path d="M 83 264 L 83 286" fill="none" stroke="#c9820a" stroke-width="1.6"/>
+<path d="M 83.0 294.0 L 79.0 285.0 L 87.0 285.0 z" fill="#c9820a"/>
+<path d="M 97 244 C 140 222, 180 214, 216 213" fill="none" stroke="#c9820a" stroke-width="1.6"/>
+<path d="M 223.0 213.0 L 214.1 217.3 L 213.9 209.2 z" fill="#c9820a"/>
+<path d="M 226 222 C 185 226, 150 238, 108 256" fill="none" stroke="#c9820a" stroke-width="1.6" stroke-dasharray="5 3"/>
+<path d="M 101.0 259.0 L 107.7 251.7 L 110.9 259.2 z" fill="#c9820a"/>
+<circle cx="230" cy="217" r="6" fill="#ffffff" stroke="#c9820a" stroke-width="2"/>
+<text x="150" y="206" font-family="Helvetica, Arial, sans-serif" font-size="12" fill="#666666" text-anchor="middle" font-weight="normal">satisfy</text>
+<text x="176" y="262" font-family="Helvetica, Arial, sans-serif" font-size="12" fill="#666666" text-anchor="middle" font-weight="normal">contenders</text>
+<path d="M 74 250 l 9 -9 l 9 9 l -9 9 z" fill="#c9820a" stroke="#ffffff" stroke-width="2"/>
+<text x="70" y="246" font-family="Helvetica, Arial, sans-serif" font-size="14" fill="#1a1a1a" text-anchor="end" font-weight="bold">Local</text>
+<text x="70" y="263" font-family="Helvetica, Arial, sans-serif" font-size="14" fill="#1a1a1a" text-anchor="end" font-weight="bold">agent</text>
+<line x1="722" y1="24" x2="722" y2="566" stroke="#666666" stroke-width="1.4" stroke-dasharray="2 5"/>
+<text x="734" y="590" font-family="Helvetica, Arial, sans-serif" font-size="12.5" fill="#1a1a1a" text-anchor="start" font-weight="bold">Site boundary</text>
+<text x="734" y="607" font-family="Helvetica, Arial, sans-serif" font-size="12" fill="#666666" text-anchor="start" font-weight="normal">connections open from inside</text>
+<text x="790" y="30" font-family="Helvetica, Arial, sans-serif" font-size="13.5" fill="#1a1a1a" text-anchor="start" font-weight="bold">HPC centers</text>
+<text x="888" y="30" font-family="Helvetica, Arial, sans-serif" font-size="12" fill="#666666" text-anchor="start" font-weight="normal">queue wait, no charge</text>
+<text x="790" y="355" font-family="Helvetica, Arial, sans-serif" font-size="13.5" fill="#1a1a1a" text-anchor="start" font-weight="bold">Clouds</text>
+<text x="850" y="355" font-family="Helvetica, Arial, sans-serif" font-size="12" fill="#666666" text-anchor="start" font-weight="normal">nodes on demand, priced per node-hour</text>
+<path d="M 596 320 C 680 320, 676 75, 760 75" fill="none" stroke="#257de0" stroke-width="1.8" marker-end="url(#a257de0)"/>
+<line x1="770" y1="75" x2="796" y2="75" stroke="#b9c0c8" stroke-width="1.4"/>
+<rect x="800" y="68" width="23" height="14" rx="7" fill="#eef0f3" stroke="#b9c0c8" stroke-width="1.5"/><rect x="827" y="68" width="23" height="14" rx="7" fill="#eef0f3" stroke="#b9c0c8" stroke-width="1.5"/><rect x="854" y="68" width="23" height="14" rx="7" fill="#ffffff" stroke="#257de0" stroke-width="1.5"/><circle cx="861.5" cy="75" r="2.6" fill="#257de0"/><circle cx="869.5" cy="75" r="2.6" fill="#257de0"/><rect x="881" y="68" width="23" height="14" rx="7" fill="#eef0f3" stroke="#b9c0c8" stroke-width="1.5"/><path d="M 910 75 L 924 75" fill="none" stroke="#b9c0c8" stroke-width="1.4" marker-end="url(#ab9c0c8)"/><rect x="930" y="61" width="8" height="8" rx="1.5" fill="#9aa3ad"/><rect x="940" y="61" width="8" height="8" rx="1.5" fill="#9aa3ad"/><rect x="950" y="61" width="8" height="8" rx="1.5" fill="#9aa3ad"/><rect x="960" y="61" width="8" height="8" rx="1.5" fill="#9aa3ad"/><rect x="970" y="61" width="8" height="8" rx="1.5" fill="#9aa3ad"/><rect x="930" y="71" width="8" height="8" rx="1.5" fill="#9aa3ad"/><rect x="940" y="71" width="8" height="8" rx="1.5" fill="#9aa3ad"/><rect x="950" y="71" width="8" height="8" rx="1.5" fill="#9aa3ad"/><rect x="960" y="71" width="8" height="8" rx="1.5" fill="#9aa3ad"/><rect x="970" y="71" width="8" height="8" rx="1.5" fill="#9aa3ad"/><rect x="930" y="81" width="8" height="8" rx="1.5" fill="#9aa3ad"/><rect x="940" y="81" width="8" height="8" rx="1.5" fill="#9aa3ad"/><rect x="950" y="81" width="8" height="8" rx="1.5" fill="#9aa3ad"/><rect x="960" y="81" width="8" height="8" rx="1.5" fill="#9aa3ad"/><rect x="970" y="81" width="8" height="8" rx="1.5" fill="#9aa3ad"/>
+<circle cx="770" cy="75" r="7.5" fill="#0f8f7e" stroke="#ffffff" stroke-width="2"/>
+<text x="985" y="72" font-family="Helvetica, Arial, sans-serif" font-size="14" fill="#1a1a1a" text-anchor="start" font-weight="bold">Tioga</text>
+<text x="985" y="89" font-family="Helvetica, Arial, sans-serif" font-size="12" fill="#666666" text-anchor="start" font-weight="normal">Flux</text>
+<path d="M 596 320 C 680 320, 676 165, 760 165" fill="none" stroke="#257de0" stroke-width="1.8" marker-end="url(#a257de0)"/>
+<line x1="770" y1="165" x2="796" y2="165" stroke="#b9c0c8" stroke-width="1.4"/>
+<rect x="800" y="158" width="23" height="14" rx="7" fill="#eef0f3" stroke="#b9c0c8" stroke-width="1.5"/><rect x="827" y="158" width="23" height="14" rx="7" fill="#eef0f3" stroke="#b9c0c8" stroke-width="1.5"/><rect x="854" y="158" width="23" height="14" rx="7" fill="#ffffff" stroke="#257de0" stroke-width="1.5"/><circle cx="861.5" cy="165" r="2.6" fill="#257de0"/><circle cx="869.5" cy="165" r="2.6" fill="#257de0"/><rect x="881" y="158" width="23" height="14" rx="7" fill="#eef0f3" stroke="#b9c0c8" stroke-width="1.5"/><path d="M 910 165 L 924 165" fill="none" stroke="#b9c0c8" stroke-width="1.4" marker-end="url(#ab9c0c8)"/><rect x="930" y="151" width="8" height="8" rx="1.5" fill="#9aa3ad"/><rect x="940" y="151" width="8" height="8" rx="1.5" fill="#9aa3ad"/><rect x="950" y="151" width="8" height="8" rx="1.5" fill="#9aa3ad"/><rect x="960" y="151" width="8" height="8" rx="1.5" fill="#9aa3ad"/><rect x="970" y="151" width="8" height="8" rx="1.5" fill="#9aa3ad"/><rect x="930" y="161" width="8" height="8" rx="1.5" fill="#9aa3ad"/><rect x="940" y="161" width="8" height="8" rx="1.5" fill="#9aa3ad"/><rect x="950" y="161" width="8" height="8" rx="1.5" fill="#9aa3ad"/><rect x="960" y="161" width="8" height="8" rx="1.5" fill="#9aa3ad"/><rect x="970" y="161" width="8" height="8" rx="1.5" fill="#9aa3ad"/><rect x="930" y="171" width="8" height="8" rx="1.5" fill="#9aa3ad"/><rect x="940" y="171" width="8" height="8" rx="1.5" fill="#9aa3ad"/><rect x="950" y="171" width="8" height="8" rx="1.5" fill="#9aa3ad"/><rect x="960" y="171" width="8" height="8" rx="1.5" fill="#9aa3ad"/><rect x="970" y="171" width="8" height="8" rx="1.5" fill="#9aa3ad"/>
+<circle cx="770" cy="165" r="7.5" fill="#0f8f7e" stroke="#ffffff" stroke-width="2"/>
+<text x="985" y="162" font-family="Helvetica, Arial, sans-serif" font-size="14" fill="#1a1a1a" text-anchor="start" font-weight="bold">Corona</text>
+<text x="985" y="179" font-family="Helvetica, Arial, sans-serif" font-size="12" fill="#666666" text-anchor="start" font-weight="normal">Flux</text>
+<path d="M 596 320 C 680 320, 676 255, 760 255" fill="none" stroke="#257de0" stroke-width="1.8" marker-end="url(#a257de0)"/>
+<line x1="770" y1="255" x2="796" y2="255" stroke="#b9c0c8" stroke-width="1.4"/>
+<rect x="800" y="248" width="23" height="14" rx="7" fill="#eef0f3" stroke="#b9c0c8" stroke-width="1.5"/><rect x="827" y="248" width="23" height="14" rx="7" fill="#eef0f3" stroke="#b9c0c8" stroke-width="1.5"/><rect x="854" y="248" width="23" height="14" rx="7" fill="#ffffff" stroke="#257de0" stroke-width="1.5"/><circle cx="861.5" cy="255" r="2.6" fill="#257de0"/><circle cx="869.5" cy="255" r="2.6" fill="#257de0"/><rect x="881" y="248" width="23" height="14" rx="7" fill="#eef0f3" stroke="#b9c0c8" stroke-width="1.5"/><path d="M 910 255 L 924 255" fill="none" stroke="#b9c0c8" stroke-width="1.4" marker-end="url(#ab9c0c8)"/><rect x="930" y="241" width="8" height="8" rx="1.5" fill="#9aa3ad"/><rect x="940" y="241" width="8" height="8" rx="1.5" fill="#9aa3ad"/><rect x="950" y="241" width="8" height="8" rx="1.5" fill="#9aa3ad"/><rect x="960" y="241" width="8" height="8" rx="1.5" fill="#9aa3ad"/><rect x="970" y="241" width="8" height="8" rx="1.5" fill="#9aa3ad"/><rect x="930" y="251" width="8" height="8" rx="1.5" fill="#9aa3ad"/><rect x="940" y="251" width="8" height="8" rx="1.5" fill="#9aa3ad"/><rect x="950" y="251" width="8" height="8" rx="1.5" fill="#9aa3ad"/><rect x="960" y="251" width="8" height="8" rx="1.5" fill="#9aa3ad"/><rect x="970" y="251" width="8" height="8" rx="1.5" fill="#9aa3ad"/><rect x="930" y="261" width="8" height="8" rx="1.5" fill="#9aa3ad"/><rect x="940" y="261" width="8" height="8" rx="1.5" fill="#9aa3ad"/><rect x="950" y="261" width="8" height="8" rx="1.5" fill="#9aa3ad"/><rect x="960" y="261" width="8" height="8" rx="1.5" fill="#9aa3ad"/><rect x="970" y="261" width="8" height="8" rx="1.5" fill="#9aa3ad"/>
+<circle cx="770" cy="255" r="7.5" fill="#0f8f7e" stroke="#ffffff" stroke-width="2"/>
+<text x="985" y="252" font-family="Helvetica, Arial, sans-serif" font-size="14" fill="#1a1a1a" text-anchor="start" font-weight="bold">Tuolumne</text>
+<text x="985" y="269" font-family="Helvetica, Arial, sans-serif" font-size="12" fill="#666666" text-anchor="start" font-weight="normal">Flux</text>
+<path d="M 596 320 C 680 320, 676 410, 760 410" fill="none" stroke="#257de0" stroke-width="1.8" marker-end="url(#a257de0)"/>
+<line x1="770" y1="410" x2="796" y2="410" stroke="#b9c0c8" stroke-width="1.4"/>
+<path d="M 828 434 a 21 21 0 0 1 6 -41 a 30 30 0 0 1 56 -9 a 25 25 0 0 1 44 13 a 19.5 19.5 0 0 1 -4 37 z" fill="#f7f9fb" stroke="#9aa3ad" stroke-width="1.5"/><rect x="836" y="407" width="14" height="14" rx="2.5" fill="#e8f1fc" stroke="#257de0" stroke-width="1.4" stroke-dasharray="3 2"/><rect x="855" y="407" width="14" height="14" rx="2.5" fill="#e8f1fc" stroke="#257de0" stroke-width="1.4" stroke-dasharray="3 2"/><rect x="874" y="407" width="14" height="14" rx="2.5" fill="#e8f1fc" stroke="#257de0" stroke-width="1.4" stroke-dasharray="3 2"/><rect x="893" y="407" width="14" height="14" rx="2.5" fill="#e8f1fc" stroke="#257de0" stroke-width="1.4" stroke-dasharray="3 2"/>
+<circle cx="770" cy="410" r="7.5" fill="#0f8f7e" stroke="#ffffff" stroke-width="2"/>
+<text x="985" y="399" font-family="Helvetica, Arial, sans-serif" font-size="14" fill="#1a1a1a" text-anchor="start" font-weight="bold">AWS</text>
+<text x="985" y="416" font-family="Helvetica, Arial, sans-serif" font-size="12" fill="#666666" text-anchor="start" font-weight="normal">EKS, c7a.4xlarge</text>
+<text x="985" y="432" font-family="Helvetica, Arial, sans-serif" font-size="12" fill="#666666" text-anchor="start" font-weight="normal">about 45 s, $0.82 per node-hour</text>
+<path d="M 596 320 C 680 320, 676 510, 760 510" fill="none" stroke="#257de0" stroke-width="1.8" marker-end="url(#a257de0)"/>
+<line x1="770" y1="510" x2="796" y2="510" stroke="#b9c0c8" stroke-width="1.4"/>
+<path d="M 828 534 a 21 21 0 0 1 6 -41 a 30 30 0 0 1 56 -9 a 25 25 0 0 1 44 13 a 19.5 19.5 0 0 1 -4 37 z" fill="#f7f9fb" stroke="#9aa3ad" stroke-width="1.5"/><rect x="836" y="507" width="14" height="14" rx="2.5" fill="#e8f1fc" stroke="#257de0" stroke-width="1.4" stroke-dasharray="3 2"/><rect x="855" y="507" width="14" height="14" rx="2.5" fill="#e8f1fc" stroke="#257de0" stroke-width="1.4" stroke-dasharray="3 2"/><rect x="874" y="507" width="14" height="14" rx="2.5" fill="#e8f1fc" stroke="#257de0" stroke-width="1.4" stroke-dasharray="3 2"/><rect x="893" y="507" width="14" height="14" rx="2.5" fill="#e8f1fc" stroke="#257de0" stroke-width="1.4" stroke-dasharray="3 2"/>
+<circle cx="770" cy="510" r="7.5" fill="#0f8f7e" stroke="#ffffff" stroke-width="2"/>
+<text x="985" y="499" font-family="Helvetica, Arial, sans-serif" font-size="14" fill="#1a1a1a" text-anchor="start" font-weight="bold">Google Cloud</text>
+<text x="985" y="516" font-family="Helvetica, Arial, sans-serif" font-size="12" fill="#666666" text-anchor="start" font-weight="normal">GKE, c2d-standard-32</text>
+<text x="985" y="532" font-family="Helvetica, Arial, sans-serif" font-size="12" fill="#666666" text-anchor="start" font-weight="normal">about 45 s, $1.45 per node-hour</text>
+<circle cx="741" cy="633" r="7.5" fill="#0f8f7e" stroke="#ffffff" stroke-width="2"/>
+<text x="755" y="637" font-family="Helvetica, Arial, sans-serif" font-size="12" fill="#666666" text-anchor="start" font-weight="normal">Site agent</text>
+</svg>

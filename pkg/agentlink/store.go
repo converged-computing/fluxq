@@ -1,6 +1,7 @@
 package agentlink
 
 import (
+	"github.com/converged-computing/fluxq/pkg/waitmodel"
 	"sort"
 	"sync"
 	"time"
@@ -46,9 +47,17 @@ type Agent struct {
 	AsOf       time.Time // newest heartbeat, by the agent's clock
 	Limits     protocol.Limits
 	ETABuckets []protocol.ETABucket `json:",omitempty"`
+	// Price is what the agent last said a node costs for an hour; nil when
+	// it has not said.
+	Price *float64 `json:",omitempty"`
 	// Paused is what the agent last said: the site has asked it to take no
 	// new work for now.
 	Paused bool `json:",omitempty"`
+	// Trust is what we have seen the site do with the work it took.
+	Trust Trust
+	// Learn is our own estimate of how long a job waits there, from how
+	// long the jobs we sent took to start (learn.go).
+	Learn waitmodel.Model
 }
 
 func (a Agent) HasScope(s string) bool {
@@ -81,6 +90,36 @@ type Work struct {
 	// needs a cancel; one the agent rejected does not.
 	Answered        bool
 	CancelRequested bool
+	// Withdrawn says we have asked the site for this job back unstarted
+	// (Link.Withdraw). Its return is then our doing, not the site's.
+	Withdrawn bool `json:",omitempty"`
+
+	// Restarts is how many times the site has itself started this attempt
+	// again, and Cause why it last failed, as the site told it.
+	Restarts int    `json:",omitempty"`
+	Cause    string `json:",omitempty"`
+
+	// For the site's record (Trust): when it accepted, the wait it had
+	// estimated for a job of this size when the offer was made, and whether
+	// this attempt has been counted for or against it.
+	AcceptedAt time.Time `json:",omitempty"`
+	EstWaitS   *int      `json:",omitempty"`
+	Judged     bool      `json:",omitempty"`
+	// For our own estimate of the site's wait (learn.go): the nodes the job
+	// asked for, how many of our jobs were at the site and not started when
+	// this one was sent, what we expected it to wait then (nil when we had
+	// nothing to go on), and whether its start has been learned from.
+	Nodes    int  `json:",omitempty"`
+	Ahead    int  `json:",omitempty"`
+	LearnedS *int `json:",omitempty"`
+	Learned  bool `json:",omitempty"`
+	// ExpectedStart is when the site's own scheduler last said it would
+	// start the job, while it waits there. Not set where it has not said.
+	ExpectedStart *time.Time `json:",omitempty"`
+	// Output is the end of what the job wrote, as its site sent it when
+	// the job ended, and OutputCut says there was more before it.
+	Output    string `json:"output,omitempty"`
+	OutputCut bool   `json:"output_cut,omitempty"`
 }
 
 // Record is one line of the audit trail: every offer, answer and refusal.
@@ -92,6 +131,21 @@ type Record struct {
 	Attempt int    `json:",omitempty"`
 	Seq     uint64 `json:",omitempty"`
 	Detail  string `json:",omitempty"`
+	// Cluster is the agent's cluster, filled in when the line is written.
+	Cluster string `json:",omitempty"`
+	// Cause and Exit, on an update, are why the site says the job ended.
+	Cause string         `json:",omitempty"`
+	Exit  *protocol.Exit `json:",omitempty"`
+	// Nodes and SaidWaitS, on an offer to a site's shared queue, are the
+	// job's size and what the site had said such a job would wait (nil for
+	// nothing): what an estimate of the site's wait is learned from.
+	Nodes     int  `json:",omitempty"`
+	SaidWaitS *int `json:",omitempty"`
+	// WaitedS, on "started", is how long the job waited in the site's
+	// shared queue before it started, in seconds: by our clock, or by the
+	// site's scheduler where that is the shorter (a job that started and
+	// ended between two reports was not timed by us at all).
+	WaitedS *float64 `json:",omitempty"`
 }
 
 // Store is the durable state behind a Link. The Link serializes every change,

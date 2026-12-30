@@ -3,6 +3,7 @@ package graph
 import (
 	"encoding/json"
 	"os"
+	"sort"
 )
 
 // JGF is the JSON Graph Format Fluxion uses for resource graphs (the same
@@ -65,6 +66,60 @@ func (g *JGF) index() (map[string]*Vertex, map[string][]string) {
 		children[e.Source] = append(children[e.Source], e.Target)
 	}
 	return byID, children
+}
+
+// TypePaths lists what a descriptive graph holds, a line for each vertex
+// with nothing under it: the types from the root's child down to it, joined
+// with "/". A software graph reads as its modules do ("modules/gcc/12.1.0").
+// What such a vertex says of itself (its properties) follows on its line,
+// in order of name: "work  value=/usr/workspace/me". The root itself (the
+// cluster) is left out. Sorted.
+func (g *JGF) TypePaths() []string {
+	byID, children := g.index()
+	hasParent := map[string]bool{}
+	for _, kids := range children {
+		for _, k := range kids {
+			hasParent[k] = true
+		}
+	}
+	var out []string
+	var walk func(id, path string, depth int)
+	walk = func(id, path string, depth int) {
+		v := byID[id]
+		if v == nil || depth > 64 { // a graph with a loop in it ends here
+			return
+		}
+		if depth > 0 {
+			if path != "" {
+				path += "/"
+			}
+			path += v.Metadata.Type
+		}
+		if len(children[id]) == 0 {
+			if path != "" {
+				names := make([]string, 0, len(v.Metadata.Properties))
+				for name := range v.Metadata.Properties {
+					names = append(names, name)
+				}
+				sort.Strings(names)
+				for _, name := range names {
+					path += "  " + name + "=" + v.Metadata.Properties[name]
+				}
+				out = append(out, path)
+			}
+			return
+		}
+		for _, k := range children[id] {
+			walk(k, path, depth+1)
+		}
+	}
+	for i := range g.Graph.Nodes {
+		if id := g.Graph.Nodes[i].ID; !hasParent[id] {
+			walk(id, "", 0)
+		}
+	}
+	sort.Strings(out)
+	return out
 }
 
 // verticesOfType returns every vertex whose metadata.Type matches.

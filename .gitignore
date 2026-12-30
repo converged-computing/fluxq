@@ -1,4 +1,5 @@
 client/py/fluxq_client.egg-info/
+client/py/build/
 vendor
 bin
 jobspecs
@@ -12,3 +13,10 @@ flux-*.out
 docs/design/figures/
 docs/design/*.pptx
 docs/design/build_deck.py
+
+# the paper is written in Overleaf; its working notes and drafts stay local
+docs/paper.md
+docs/oxide-paper.md
+docs/pearc/
+docs/fluxq-pearc*
+docs/Provisioning_HPC_Jobs_Across_Clouds_and_HPC_Centers.zip

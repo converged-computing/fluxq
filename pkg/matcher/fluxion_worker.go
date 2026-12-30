@@ -54,13 +54,20 @@ func RunWorkerIfRequested() {
 	if len(os.Args) < 2 || os.Args[1] != workerArg {
 		return
 	}
-	in := bufio.NewScanner(os.Stdin)
-	in.Buffer(make([]byte, 1<<20), 64<<20) // graphs can be large
+	// A request is one line, and the line that carries a graph has no upper
+	// bound: a site of a thousand nodes with a vertex for every core is past
+	// 64 MiB. A scanner with a largest line stopped there and the worker
+	// exited, which the caller saw only as a broken pipe.
+	in := bufio.NewReaderSize(os.Stdin, 1<<20)
 	out := json.NewEncoder(os.Stdout)
 	var cli *fluxcli.ReapiClient
-	for in.Scan() {
+	for {
+		line, rerr := in.ReadBytes('\n')
+		if len(line) == 0 && rerr != nil {
+			break
+		}
 		var r wreq
-		if err := json.Unmarshal(in.Bytes(), &r); err != nil {
+		if err := json.Unmarshal(line, &r); err != nil {
 			_ = out.Encode(wresp{Err: "bad request: " + err.Error()})
 			continue
 		}

@@ -6,7 +6,7 @@
 # Run it inside a Flux instance:
 #
 #   make build
-#   flux start --test-size=4 bash hack/e2e-agent.sh
+#   flux start --test-size=4 bash test/e2e-agent.sh
 #
 # It is the README's site-agent walkthrough, checked: key, serve, enroll,
 # agent init and run, signed submit, the job completing in Flux, and then the
@@ -93,8 +93,12 @@ say "4. on the site: enroll the agent and run it"
 # The token goes in the environment: a command line can be read by other users.
 refused "a token that is not a token" \
     env FLUXQ_ENROLL_TOKEN="bogus" "$BIN" agent init --dir "$work/agent0" --cluster hazel --principal "$PUB"
-FLUXQ_ENROLL_TOKEN="$TOKEN" "$BIN" agent init --dir "$work/agent" --cluster hazel --principal "$PUB"
-grep -q "\"pin\": \"$FLUXQ_PIN\"" "$work/agent/config.json" || fail "the agent did not take the TLS pin from the token"
+# The policy's limits are answered for as the agent is made: every default
+# kept but the last, which lets a finished job's output leave the site.
+printf '\n\n\n\n\n\ny\n' | FLUXQ_ENROLL_TOKEN="$TOKEN" "$BIN" agent init --dir "$work/agent" --cluster hazel --principal "$PUB" --interactive
+grep -q '"send_output": true' "$work/agent/hazel/policy.json" || fail "agent init --interactive did not write the answer: $(cat "$work/agent/hazel/policy.json")"
+grep -q '"max_nodes": 1' "$work/agent/hazel/policy.json" || fail "a question answered with Enter did not keep its default"
+grep -q "\"pin\": \"$FLUXQ_PIN\"" "$work/agent/hazel/config.json" || fail "the agent did not take the TLS pin from the token"
 "$BIN" agent run --dir "$work/agent" >"$work/agent.log" 2>&1 &
 agent_pid=$!
 pids+=("$agent_pid")
@@ -108,6 +112,13 @@ until_ok 90 "the job to complete" sh -c "'$BIN' jobs --server '$URL' | grep -q C
 "$BIN" jobs "${S[@]}"
 flux jobs -a --no-header --format='{id.f58} {name} {result}' | tee "$work/flux-jobs.out"
 grep -q COMPLETED "$work/flux-jobs.out" || fail "Flux has no completed job: the work did not really run at the site"
+# What it wrote comes back with the news that it ended: here, the node's name.
+"$BIN" log "${S[@]}" job-0001 | tee "$work/log.out"
+grep -qx "$(hostname)" "$work/log.out" || fail "fluxq log does not show what the job wrote at the site"
+# How long it waited in the site's queue is learned from, though the job was
+# over before anyone saw it run: the scheduler's own record of it came with
+# the news that it ended.
+grep 'agent-link learn' "$work/serve.log" | grep 'work=job-0001#1' || fail "the control plane learned nothing of how long the job waited at the site"
 
 say "5b. pause the agent while it is pulling, then resume it"
 "$BIN" agent pause --dir "$work/agent" --reason "e2e"
@@ -120,17 +131,41 @@ until_ok 30 "hazel to take work again" sh -c "'$BIN' agents --server '$URL' | gr
 until_ok 90 "the job that waited out the pause to complete" \
     sh -c "[ \"\$('$BIN' jobs --server '$URL' | grep -c COMPLETED)\" -ge 2 ]"
 
-say "5c. the site says how long a job would wait in its queue"
+say "5c. nothing is made up about the wait: only what the site's scheduler says is shown"
+# Flux cannot be asked when a new job would start. What it does say is when
+# it plans to start jobs that are waiting; with none waiting there is no
+# wait to show, and none is invented.
 "$BIN" satisfy "${S[@]}" --file "$JOB" | tee "$work/satisfy.out"
-grep hazel "$work/satisfy.out" | grep -qw 0s || fail "an idle site should report no wait"
+grep hazel "$work/satisfy.out" | awk '{ exit !($5 == "-") }' || fail "a wait was shown that Flux did not give"
+# For a job that is waiting, the scheduler's own planned start time is passed
+# on: Flux plans one for the job at the head of its queue.
 # Somebody else's job, put straight into Flux, on every node for ten minutes.
 other=$(flux submit -N"$(flux getattr size)" -t 10m sleep 600)
-until_ok 30 "hazel to report a wait of minutes" \
-    sh -c "'$BIN' satisfy --server '$URL' --file '$JOB' | grep hazel | grep -Eq ' [0-9]+m[0-9]+s '"
+until_ok 30 "the other user's job to run" sh -c "flux jobs -no '{state}' $other | grep -q RUN"
+"$BIN" submit "${S[@]}" --file "$JOB"
+until_ok 60 "the job's planned start to reach the control plane" \
+    sh -c "'$BIN' jobs --server '$URL' | grep PENDING | grep -Eq ' in [0-9]+m'"
+"$BIN" jobs "${S[@]}"
+waiting=$("$BIN" jobs "${S[@]}" | awk '$3 == "PENDING" { print $1 }' | head -n 1)
+"$BIN" job "${S[@]}" "$waiting" | tee "$work/job.out"
+grep -q "by the site's scheduler" "$work/job.out" || fail "fluxq job does not show the scheduler's planned start"
+# And a new job is told what the scheduler plans for the ones waiting.
+until_ok 30 "satisfy to show the wait the scheduler plans for waiting jobs" \
+    sh -c "'$BIN' satisfy --server '$URL' --file '$JOB' | grep hazel | grep -Eq ' [0-9]+m[0-9]*s? '"
 "$BIN" satisfy "${S[@]}" --file "$JOB"
+# A job cancelled at the site, not with fluxq: Flux records who did it, and
+# its owner there cancelling it is final (anyone else, and it is placed again).
+"$BIN" submit "${S[@]}" --file "$JOB"
+until_ok 60 "a second job to wait at the site" sh -c "[ \"\$('$BIN' jobs --server '$URL' | grep -c PENDING)\" -ge 2 ]"
+until_ok 30 "two jobs to wait in Flux" sh -c "[ \"\$(flux jobs -no '{state}' | grep -c SCHED)\" -ge 2 ]"
+newest=$(flux jobs -no '{id} {state}' | awk '$2 == "SCHED" { print $1 }' | head -n 1)
+flux cancel "$newest"
+until_ok 60 "the cancel at the site to reach the control plane" \
+    sh -c "'$BIN' jobs --server '$URL' | grep CANCELLED | grep -q 'by its owner there, not with fluxq cancel'"
+"$BIN" jobs "${S[@]}"
 flux cancel "$other"
-until_ok 30 "hazel's wait to clear with its queue" \
-    sh -c "'$BIN' satisfy --server '$URL' --file '$JOB' | grep hazel | grep -qw 0s"
+until_ok 90 "the waiting job to run once the site is free" \
+    sh -c "[ \"\$('$BIN' jobs --server '$URL' | grep -c COMPLETED)\" -ge 3 ]"
 
 say "6. what must be refused"
 refused "an enrollment token used twice" \
@@ -173,7 +208,7 @@ until_ok 90 "a third job to complete after the restart" \
 "$BIN" jobs "${S[@]}"
 
 say "8. revoke the agent"
-AGENT=$(grep -o 'agt_[A-Za-z0-9_-]*' "$work/agent/config.json" | head -n 1)
+AGENT=$(grep -o 'agt_[A-Za-z0-9_-]*' "$work/agent/hazel/config.json" | head -n 1)
 "$BIN" agent revoke "${S[@]}" --id "$AGENT"
 kill "$agent_pid" 2>/dev/null || true
 refused "a revoked agent" "$BIN" agent run --dir "$work/agent" --once

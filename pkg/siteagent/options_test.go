@@ -1,6 +1,7 @@
 package siteagent
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -100,13 +101,13 @@ func TestOptionsAreReadStrictly(t *testing.T) {
 		}
 		return o.Resolve()
 	}
-	r, err := load("long_poll: true\nwait: windowed\ndecline_over_wait: 45m\nkubernetes:\n  namespace: work\n  image: busybox:1.36\n")
-	want := Resolved{LongPoll: true, Wait: "windowed", DeclineOverWait: 45 * time.Minute,
+	r, err := load("long_poll: true\nwait: windowed\ndecline_over_wait: 45m\nreturn_after: 2h\nprice_per_node_hour: 1.5\nkubernetes:\n  namespace: work\n  image: busybox:1.36\n")
+	want := Resolved{LongPoll: true, Wait: "windowed", DeclineOverWait: 45 * time.Minute, ReturnAfter: 2 * time.Hour, PricePerNodeHour: 1.5,
 		Kubernetes: KubernetesOptions{Namespace: "work", Image: "busybox:1.36"}}
 	if err != nil || !reflect.DeepEqual(r, want) {
 		t.Errorf("a full file: %+v %v", r, err)
 	}
-	if r, err := load(""); err != nil || r.Wait != "fcfs" || r.Kubernetes.Namespace != "default" {
+	if r, err := load(""); err != nil || r.Wait != "scheduler" || r.Kubernetes.Namespace != "default" {
 		t.Errorf("an empty file is the defaults: %+v %v", r, err)
 	}
 	if o, err := LoadOptions(filepath.Join(dir, "missing.yaml")); err != nil || !reflect.DeepEqual(o, Options{}) {
@@ -119,6 +120,11 @@ func TestOptionsAreReadStrictly(t *testing.T) {
 		"an unknown estimator":         "wait: oracle\n",
 		"a wait that is not a time":    "decline_over_wait: soon\n",
 		"a negative wait":              "decline_over_wait: -5m\n",
+		"a limit that is not a time":   "return_after: later\n",
+		"a negative limit":             "return_after: -1h\n",
+		"a timeout advice it has not":  "on_timeout: retry\n",
+		"a negative price":             "price_per_node_hour: -3\n",
+		"a price that is not a number": "price_per_node_hour: cheap\n",
 		"the same option twice":        "wait: fcfs\nwait: windowed\n",
 		"a value of the wrong kind":    "long_poll: sometimes\n",
 		"not YAML":                     "{{{\n",
@@ -143,5 +149,105 @@ func TestTheDocumentedTemplateIsTheTemplate(t *testing.T) {
 		if !strings.Contains(string(doc), "| `"+m+"` |") {
 			t.Errorf("docs/agent.md does not say where to start an agent for %s", m)
 		}
+	}
+}
+
+// Queue and bank names belong to a site, so the site names them for a job
+// that names none, and leaves alone a job that does.
+func TestTheSiteNamesTheQueueForAJobThatNamesNone(t *testing.T) {
+	// The names are the site's own, in policy.json: the first listed is
+	// where a job that names none goes.
+	if q, b := (Policy{Queues: []string{"pdebug", "pbatch"}, Banks: []string{"guests"}}).Own(); q != "pdebug" || b != "guests" {
+		t.Fatalf("the first of each list: %q %q", q, b)
+	}
+	if q, b := (Policy{}).Own(); q != "" || b != "" {
+		t.Errorf("empty lists leave it to the scheduler: %q %q", q, b)
+	}
+	if q, _ := (Policy{Queues: []string{"p debug; rm"}}).Own(); q != "" {
+		t.Errorf("a name a scheduler would not take is not used: %q", q)
+	}
+	system := func(spec []byte) map[string]any {
+		t.Helper()
+		var doc struct {
+			Attributes struct {
+				System map[string]any `json:"system"`
+			} `json:"attributes"`
+			Tasks []any `json:"tasks"`
+		}
+		if err := json.Unmarshal(spec, &doc); err != nil || len(doc.Tasks) != 1 {
+			t.Fatalf("the jobspec did not survive: %s %v", spec, err)
+		}
+		return doc.Attributes.System
+	}
+	plain := []byte(`{"version":1,"tasks":[{"command":["hostname"]}],"attributes":{"system":{"duration":60}}}`)
+	got, err := withSiteDefaults(plain, "pdebug", "guests")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s := system(got); s["queue"] != "pdebug" || s["bank"] != "guests" || s["duration"] != float64(60) {
+		t.Errorf("a job that names neither gets the site's: %v", s)
+	}
+	named := []byte(`{"version":1,"tasks":[{"command":["hostname"]}],"attributes":{"system":{"queue":"pbatch"}}}`)
+	got, _ = withSiteDefaults(named, "pdebug", "guests")
+	if s := system(got); s["queue"] != "pbatch" || s["bank"] != "guests" {
+		t.Errorf("a job that names a queue keeps it: %v", s)
+	}
+	bare := []byte(`{"version":1,"tasks":[{"command":["hostname"]}]}`)
+	got, _ = withSiteDefaults(bare, "pdebug", "")
+	if s := system(got); s["queue"] != "pdebug" || s["bank"] != nil {
+		t.Errorf("a job with no attributes at all: %v", s)
+	}
+	if got, _ := withSiteDefaults(plain, "", ""); string(got) != string(plain) {
+		t.Error("a site that names nothing changes nothing")
+	}
+	// The wait reported for a job that names no queue is the wait in the
+	// site's own choice of queue, when the scheduler has it.
+	a := &Agent{SiteQueue: "pdebug"}
+	site := QueueState{Default: "pbatch", ByQueue: map[string]QueueNodes{"pbatch": {Nodes: 10}, "pdebug": {Nodes: 2}}}
+	if q := a.ownQueue(site); q != "pdebug" {
+		t.Errorf("the site's own queue: %q", q)
+	}
+	a.SiteQueue = "nosuch"
+	if q := a.ownQueue(site); q != "pbatch" {
+		t.Errorf("a queue the scheduler does not have falls back to its default: %q", q)
+	}
+}
+
+// Every job is told which site it is at, whatever it says of that itself.
+func TestAJobIsToldWhichSiteItIsAt(t *testing.T) {
+	env := func(spec []byte) map[string]string {
+		t.Helper()
+		var doc struct {
+			Attributes struct {
+				System struct {
+					Environment map[string]string `json:"environment"`
+					Duration    int               `json:"duration"`
+				} `json:"system"`
+			} `json:"attributes"`
+		}
+		if err := json.Unmarshal(spec, &doc); err != nil {
+			t.Fatal(err)
+		}
+		if doc.Attributes.System.Duration != 60 {
+			t.Fatalf("the rest of the job must be kept: %s", spec)
+		}
+		return doc.Attributes.System.Environment
+	}
+	plain := []byte(`{"version":1,"attributes":{"system":{"duration":60}}}`)
+	got, err := withSiteName(plain, "hazel")
+	if err != nil || len(env(got)) != 1 || env(got)[SiteVariable] != "hazel" {
+		t.Fatalf("a job with no environment: %s, %v", got, err)
+	}
+	own := []byte(`{"version":1,"attributes":{"system":{"duration":60,"environment":{"OMP_NUM_THREADS":"4","FLUXQ_CLUSTER":"elsewhere"}}}}`)
+	got, err = withSiteName(own, "hazel")
+	if e := env(got); err != nil || len(e) != 2 || e[SiteVariable] != "hazel" || e["OMP_NUM_THREADS"] != "4" {
+		t.Fatalf("a job with an environment of its own: %s, %v", got, err)
+	}
+	bare := []byte(`{"version":1,"attributes":{"system":{"duration":60}},"tasks":[]}`)
+	if got, _ := withSiteName(bare, ""); string(got) != string(bare) {
+		t.Fatalf("an agent with no name changes nothing: %s", got)
+	}
+	if _, err := withSiteName([]byte(`{"attributes":{"system":{"environment":"PATH=/bin"}}}`), "hazel"); err == nil {
+		t.Fatal("an environment that is not an object must be refused")
 	}
 }

@@ -8,11 +8,14 @@ from __future__ import annotations
 import argparse
 import importlib.util
 import json
+import os
 import sys
 
 import anyio
 from behalf import make_runner, run_task
 
+from .prepare import PrepareTask
+from .control import Control
 from .jobspec import save_jobspecs
 from .select import SelectorTask
 
@@ -109,10 +112,78 @@ def cmd_select(args) -> None:
         print(f"  {path}")
 
 
+def _add_prepare(sub) -> None:
+    s = sub.add_parser(
+        "prepare",
+        help="carry out an instruction at each site: the agent writes scripts, the sites run them as jobs",
+    )
+    s.add_argument("--backend", choices=list(_BACKEND_SDK), default=None)
+    s.add_argument("--model", default=None, help="model name for the chosen backend")
+    s.add_argument("--manifest", help="saved run manifest JSON (skips the conversation)")
+    s.add_argument("--instruction", help="what to do at each site, and how to tell it worked")
+    s.add_argument("--instruction-file", help="the instruction, in a file")
+    s.add_argument("--sites", help="the clusters to do it at, comma-separated")
+    s.add_argument("--root", default="", help="a directory at the sites; with it, a job starts in ROOT/SITE")
+    s.add_argument("--cores", type=int, default=16, help="cores of a job")
+    s.add_argument("--duration", type=int, default=3600, help="its time limit (seconds)")
+    s.add_argument("--jobs", type=int, default=5, help="jobs sent to one site, at most")
+    s.add_argument("--out", default="prepared", help="where the record is written, here")
+    s.add_argument("--fluxq", help="the fluxq program (default: $FLUXQ_BIN, else on PATH)")
+    s.add_argument(
+        "--yes",
+        action="store_true",
+        help="do not ask before the plan is run or before each job is sent",
+    )
+    s.set_defaults(func=cmd_prepare)
+
+
+def cmd_prepare(args) -> None:
+    backend = resolve_backend(args.backend)
+    instruction = args.instruction
+    if args.instruction_file:
+        instruction = open(args.instruction_file).read()
+    manifest = None
+    if args.manifest:
+        manifest = json.load(open(args.manifest))
+    elif instruction and args.sites:
+        manifest = {
+            "instruction": instruction,
+            "sites": [s for s in args.sites.split(",") if s],
+            "root": args.root,
+            "cores": args.cores,
+            "duration_s": args.duration,
+            "jobs": args.jobs,
+            "out": args.out,
+        }
+    # With neither a manifest nor an instruction and sites, the agent asks
+    # for what is missing first.
+    always = lambda *a: True
+    outcome = anyio.run(
+        lambda: run_task(
+            PrepareTask(Control(binary=args.fluxq)),
+            make_runner(backend, args.model),
+            manifest,
+            **({"confirm_fn": always, "approve_fn": always} if args.yes else {}),
+        )
+    )
+    if not outcome.approved:
+        print("not run")
+        return
+    record = outcome.result or {}
+    out = outcome.manifest["out"]
+    print(f"\nrecord: {os.path.join(out, 'prepare.json')} (backend: {backend})")
+    said = {True: "worked", False: "did NOT work", None: "not reported"}
+    for site, state in record.items():
+        print(f"  {site}: {said[state['worked']]}, {len(state['jobs'])} job(s). {state['summary']}")
+    if not all(state["worked"] for state in record.values()):
+        raise SystemExit(1)
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="fluxq", description="fluxq Python client")
     sub = p.add_subparsers(dest="cmd", required=True)
     _add_select(sub)
+    _add_prepare(sub)
     return p
 
 

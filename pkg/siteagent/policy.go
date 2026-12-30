@@ -35,10 +35,65 @@ type Policy struct {
 	MaxGPUsPerNode  int `json:"max_gpus_per_node"`  // 0: no GPU jobs
 	MaxCoresPerNode int `json:"max_cores_per_node"` // 0: whatever a node has
 
-	// Queues and Banks a job may name. A job naming one that is not listed is
-	// refused; with an empty list a job may not name one at all.
+	// Queues and Banks are this site's, for jobs through this agent. Their
+	// names mean something here only, so a job offered to several sites
+	// should name none, and the site then uses the FIRST listed (with an
+	// empty list: whatever the scheduler's own default is). A job that does
+	// name one is refused unless it is listed.
 	Queues []string `json:"queues"`
 	Banks  []string `json:"banks"`
+
+	// SendOutput lets the end of a finished job's output (at most MaxOutput
+	// bytes) leave the site with the news that the job ended, for whoever
+	// submitted it to read with `fluxq log`. False, the default, keeps what
+	// jobs write at the site.
+	SendOutput bool `json:"send_output"`
+
+	// Provision is what this agent may create to run work on. Absent, it
+	// may create nothing: only a provisioner has it, and like every limit
+	// here it is written at the site by whoever holds the cloud account.
+	Provision *ProvisionPolicy `json:"provision,omitempty"`
+}
+
+// ProvisionPolicy bounds what a provisioner may ask a cloud for. Every
+// limit must be written down; a missing one denies.
+type ProvisionPolicy struct {
+	// Types are the instance types it may create.
+	Types []string `json:"types"`
+	// MaxInstances is the most it may hold for one job at once.
+	MaxInstances int `json:"max_instances"`
+	// MaxPricePerHour is the most one job's instances together may cost
+	// for an hour, in the unit the cloud prices in.
+	MaxPricePerHour float64 `json:"max_price_per_hour"`
+	// MaxSpendPerJob is the most that may be spent on one job, counting
+	// what was paid for instances that came and were let go again.
+	MaxSpendPerJob float64 `json:"max_spend_per_job"`
+}
+
+// Allows says whether a set of instances is inside the policy: counts by
+// type, and what they cost together for an hour.
+func (p *ProvisionPolicy) Allows(counts map[string]int, pricePerHour float64) error {
+	if p == nil {
+		return errors.New("site policy has no provision section: this agent may create nothing")
+	}
+	total := 0
+	for typ, n := range counts {
+		ok := false
+		for _, t := range p.Types {
+			ok = ok || t == typ
+		}
+		if !ok {
+			return fmt.Errorf("instance type %s is not in the site policy", typ)
+		}
+		total += n
+	}
+	if total > p.MaxInstances {
+		return fmt.Errorf("%d instances asked, site policy allows %d", total, p.MaxInstances)
+	}
+	if pricePerHour > p.MaxPricePerHour {
+		return fmt.Errorf("%.2f an hour, site policy allows %.2f", pricePerHour, p.MaxPricePerHour)
+	}
+	return nil
 }
 
 // DefaultPolicy is what `agent init` writes: small enough to be safe to start
@@ -47,6 +102,9 @@ func DefaultPolicy(principal string) Policy {
 	return Policy{Principals: []string{principal}, MaxNodes: 1, MaxWalltimeS: 3600, MaxActiveJobs: 4,
 		Queues: []string{}, Banks: []string{}}
 }
+
+// SavePolicy writes a policy file, readable and writable by its owner only.
+func SavePolicy(path string, p Policy) error { return writeJSON(path, p, 0o600) }
 
 func LoadPolicy(path string) (Policy, map[string]ed25519.PublicKey, error) {
 	var p Policy
@@ -67,6 +125,9 @@ func LoadPolicy(path string) (Policy, map[string]ed25519.PublicKey, error) {
 	}
 	if p.MaxNodes <= 0 || p.MaxWalltimeS <= 0 || p.MaxActiveJobs <= 0 {
 		return p, nil, fmt.Errorf("%s: max_nodes, max_walltime_s and max_active_jobs must all be set (a missing limit denies everything)", path)
+	}
+	if v := p.Provision; v != nil && (len(v.Types) == 0 || v.MaxInstances <= 0 || v.MaxPricePerHour <= 0 || v.MaxSpendPerJob <= 0) {
+		return p, nil, fmt.Errorf("%s: provision needs types, max_instances, max_price_per_hour and max_spend_per_job (a missing limit denies everything)", path)
 	}
 	if len(p.Principals) == 0 {
 		return p, nil, fmt.Errorf("%s: no principals; nobody's work would be accepted", path)
@@ -89,6 +150,18 @@ func (r *refusal) Error() string { return r.reason.Code + ": " + r.reason.Detail
 
 func refuse(code, format string, args ...any) *refusal {
 	return &refusal{protocol.Reason{Code: code, Detail: fmt.Sprintf(format, args...)}}
+}
+
+// Own returns the queue and bank this site puts a job in when the job names
+// none: the first of each list, where the name is one a scheduler takes.
+func (p Policy) Own() (queue, bank string) {
+	if len(p.Queues) > 0 && queueName.MatchString(p.Queues[0]) {
+		queue = p.Queues[0]
+	}
+	if len(p.Banks) > 0 && queueName.MatchString(p.Banks[0]) {
+		bank = p.Banks[0]
+	}
+	return queue, bank
 }
 
 // Check decides whether a (verified) jobspec is within policy. active is how

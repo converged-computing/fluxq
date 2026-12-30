@@ -7,6 +7,7 @@
 package api
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/hex"
@@ -15,12 +16,16 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"text/tabwriter"
+	"time"
 
 	"github.com/converged-computing/fluxq/pkg/agentlink"
+	"github.com/converged-computing/fluxq/pkg/events"
 	"github.com/converged-computing/fluxq/pkg/graph"
+	"github.com/converged-computing/fluxq/pkg/hold"
 	"github.com/converged-computing/fluxq/pkg/identity"
 	"github.com/converged-computing/fluxq/pkg/jobspec"
 	"github.com/converged-computing/fluxq/pkg/manager"
@@ -55,6 +60,11 @@ type Server struct {
 	// call, and which TLS key they must find there.
 	PublicURL string
 	TLSPin    string
+	// JoinOpen admits a site that asks to join (POST /v1/agents/join) at
+	// once, with no answer from the owner. Otherwise it waits to be approved.
+	JoinOpen bool
+	// Events is the control plane's event log, served at /v1/events when set.
+	Events *events.Log
 }
 
 // NewServer wires the default auth: allow-all jobs, secret-gated cluster edits.
@@ -88,6 +98,8 @@ func (s *Server) Routes() *http.ServeMux {
 	handle("GET /v1/clusters/{name}", o(s.cluster))
 	// subsystems (POST/DELETE on the typed subresource = add/remove)
 	handle("GET /v1/vocabulary", o(s.vocabulary))
+	handle("GET /v1/clusters/{name}/subsystems/{sub}", o(s.subsystem))
+	handle("GET /v1/clusters/{name}/preferences", o(s.preferences))
 	handle("POST /v1/clusters/{name}/subsystems/{sub}", o(s.registerSubsystem))
 	handle("DELETE /v1/clusters/{name}/subsystems/{sub}", o(s.unregisterSubsystem))
 	// jobs
@@ -102,6 +114,12 @@ func (s *Server) Routes() *http.ServeMux {
 	handle("GET /v1/jobs/{id}/log", o(s.log))
 	handle("POST /v1/jobs/{id}/cancel", o(s.cancelJob))
 	handle("POST /v1/jobs/cancel", o(s.cancelAll))
+	// how the control plane chooses between clusters, read and changed
+	handle("GET /v1/rule", o(s.rule))
+	handle("POST /v1/rule", o(s.setRule))
+	if s.Events != nil {
+		handle("GET /v1/events", o(s.events))
+	}
 	// site agents: only with hardened auth
 	if s.Auth != nil && s.Link != nil {
 		handle("POST /v1/agents/enroll", o(s.enroll))
@@ -109,7 +127,12 @@ func (s *Server) Routes() *http.ServeMux {
 		handle("POST /v1/agents/{id}/revoke", o(s.revokeAgent))
 		handle("GET /v1/audit", o(s.audit))
 		handle("POST /v1/agents/register", s.registerAgent) // enrollment token + proof of the new key
-		handle("POST /v1/agents/{id}/sync", s.syncAgent)    // the agent's own key
+		handle("POST /v1/agents/join", s.joinAgent)         // no token: proof of a new key, then the owner's approval
+		handle("GET /v1/agents/joins", o(s.joins))
+		handle("POST /v1/agents/joins/{cluster}/approve", o(s.approveJoin))
+		handle("POST /v1/agents/joins/{cluster}/deny", o(s.denyJoin))
+		handle("POST /v1/agents/joins/{cluster}/expect", o(s.expectJoin)) // approval ahead of the request
+		handle("POST /v1/agents/{id}/sync", s.syncAgent)                  // the agent's own key
 	}
 	return mux
 }
@@ -290,6 +313,45 @@ type SubsystemSpec struct {
 	Graph       *graph.JGF `json:"graph"`
 }
 
+// subsystem returns one of a cluster's graphs whole: what `GET /v1/clusters`
+// gives of it is only the set of its types, which loses that 12.1.0 is a
+// version of gcc.
+func (s *Server) subsystem(w http.ResponseWriter, r *http.Request) {
+	cg, ok := s.M.Fleet.Get(r.PathValue("name"))
+	if !ok {
+		http.Error(w, "not found", http.StatusNotFound)
+		return
+	}
+	sub := r.PathValue("sub")
+	g := cg.Subsystems[sub]
+	if g == nil {
+		http.Error(w, "not found", http.StatusNotFound)
+		return
+	}
+	writeJSON(w, SubsystemSpec{Descriptive: cg.IsDescriptive(sub), Graph: g})
+}
+
+// PreferencesSpec is how the owner of the account at a site wants work
+// submitted and run there, as the site's agent passed it on.
+type PreferencesSpec struct {
+	Cluster string `json:"cluster"`
+	Text    string `json:"text"`
+}
+
+func (s *Server) preferences(w http.ResponseWriter, r *http.Request) {
+	name := r.PathValue("name")
+	if s.Link == nil {
+		http.Error(w, "not found", http.StatusNotFound)
+		return
+	}
+	text, ok := s.Link.Preferences(name)
+	if !ok {
+		http.Error(w, "not found", http.StatusNotFound)
+		return
+	}
+	writeJSON(w, PreferencesSpec{Cluster: name, Text: text})
+}
+
 func (s *Server) registerSubsystem(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("name")
 	if err := s.ClusterAuth.AuthenticateClusterEdit(r, name); err != nil {
@@ -414,10 +476,78 @@ func (s *Server) job(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "not found", http.StatusNotFound)
 		return
 	}
-	writeJSON(w, j)
+	writeJSON(w, s.view(j))
 }
 
-func (s *Server) jobs(w http.ResponseWriter, r *http.Request) { writeJSON(w, s.M.Queue.All()) }
+// jobs lists every job, or with ?workflow=LABEL the jobs of one workflow run.
+func (s *Server) jobs(w http.ResponseWriter, r *http.Request) {
+	all := s.M.Queue.All()
+	if wf := r.URL.Query().Get("workflow"); wf != "" {
+		kept := []queue.Job{}
+		for _, j := range all {
+			if j.Spec.Workflow() == wf {
+				kept = append(kept, j)
+			}
+		}
+		all = kept
+	}
+	views := make([]JobView, len(all))
+	for i, j := range all {
+		views[i] = s.view(j)
+	}
+	writeJSON(w, views)
+}
+
+// maxEventWait is the longest one request for events is held open.
+const maxEventWait = 60 * time.Second
+
+// events serves the event log to a reader that keeps a cursor:
+//
+//	GET /v1/events?after=N[&job=ID][&workflow=LABEL][&kind=job.][&limit=100][&wait=30]
+//
+// It answers with the events after N that the filter takes and the cursor
+// for the next request. With wait (seconds, at most 60) and nothing to give,
+// it holds the request until an event arrives, so a reader hears at once
+// and asks seldom. after=-1 is "from now": only the cursor comes back.
+func (s *Server) events(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	f := events.Filter{Job: q.Get("job"), Workflow: q.Get("workflow"), Kind: q.Get("kind")}
+	limit, _ := strconv.Atoi(q.Get("limit"))
+	if limit <= 0 || limit > 1000 {
+		limit = 100
+	}
+	if q.Get("after") == "-1" {
+		writeJSON(w, events.Page{Events: []events.Event{}, Next: s.Events.Head()})
+		return
+	}
+	var after uint64
+	if v := q.Get("after"); v != "" {
+		n, err := strconv.ParseUint(v, 10, 64)
+		if err != nil {
+			http.Error(w, "after: want the number of the last event seen, or -1 for now", http.StatusBadRequest)
+			return
+		}
+		after = n
+	}
+	wait := time.Duration(0)
+	if n, err := strconv.Atoi(q.Get("wait")); err == nil && n > 0 {
+		wait = min(time.Duration(n)*time.Second, maxEventWait)
+	}
+	var page events.Page
+	var err error
+	if wait > 0 {
+		ctx, cancel := context.WithTimeout(r.Context(), wait)
+		defer cancel()
+		page, err = s.Events.Wait(ctx, after, f, limit)
+	} else {
+		page, err = s.Events.Read(after, f, limit)
+	}
+	if err != nil {
+		http.Error(w, "the event log could not be read", http.StatusInternalServerError)
+		return
+	}
+	writeJSON(w, page)
+}
 
 func (s *Server) log(w http.ResponseWriter, r *http.Request) {
 	out, err := s.M.Logs(r.PathValue("id"))
@@ -489,16 +619,104 @@ func writeJSON(w http.ResponseWriter, v any) {
 }
 
 // RenderTable prints a flux-jobs-like table (handy from the demo / CLI).
-func RenderTable(w interface {
-	Write([]byte) (int, error)
-}, jobs []queue.Job) {
+func RenderTable(w io.Writer, jobs []queue.Job) {
+	views := make([]JobView, len(jobs))
+	for i, j := range jobs {
+		views[i] = JobView{Job: j}
+	}
+	RenderJobs(w, views, time.Now())
+}
+
+// SiteAttempt is what the control plane knows of a job's current attempt at
+// a site an agent answers for.
+type SiteAttempt struct {
+	Agent      string     `json:"agent"`
+	Attempt    int        `json:"attempt"`
+	Native     string     `json:"native,omitempty"` // the job's id in the site's own scheduler
+	OfferedAt  *time.Time `json:"offered_at,omitempty"`
+	AcceptedAt *time.Time `json:"accepted_at,omitempty"`
+	// EstWaitS is the wait the site reported for a job like this when it
+	// was offered, if it reported one. ExpectedStart is when the site's own
+	// scheduler last said it would start this job, while it waits there; it
+	// is absent where the scheduler has not said.
+	EstWaitS      *int       `json:"est_wait_s,omitempty"`
+	ExpectedStart *time.Time `json:"expected_start,omitempty"`
+	// LearnedWaitS is what the control plane itself expected the job to
+	// wait there when it was offered, from the jobs it had seen start
+	// (absent when it had nothing to go on), and Ahead how many of our
+	// jobs were at the site and not started then.
+	LearnedWaitS *int   `json:"learned_wait_s,omitempty"`
+	Ahead        int    `json:"ahead,omitempty"`
+	Restarts     int    `json:"restarts,omitempty"`
+	Cause        string `json:"cause,omitempty"`
+}
+
+// JobView is a job as the API gives it: the job, and its attempt at a site.
+type JobView struct {
+	queue.Job
+	Site *SiteAttempt `json:",omitempty"`
+}
+
+func (s *Server) view(j queue.Job) JobView {
+	v := JobView{Job: j}
+	i := strings.LastIndex(j.RemoteHandle, "#")
+	if s.Link == nil || i < 0 {
+		return v
+	}
+	attempt, err := strconv.Atoi(j.RemoteHandle[i+1:])
+	if err != nil {
+		return v
+	}
+	w, ok := s.Link.Store.GetWork(j.RemoteHandle[:i], attempt)
+	if !ok {
+		return v
+	}
+	a := &SiteAttempt{Agent: w.Agent, Attempt: w.Attempt, Native: w.Native, EstWaitS: w.EstWaitS, LearnedWaitS: w.LearnedS, Ahead: w.Ahead, Restarts: w.Restarts, Cause: w.Cause,
+		ExpectedStart: w.ExpectedStart}
+	if !w.OfferedAt.IsZero() {
+		t := w.OfferedAt
+		a.OfferedAt = &t
+	}
+	if !w.AcceptedAt.IsZero() {
+		t := w.AcceptedAt
+		a.AcceptedAt = &t
+	}
+	v.Site = a
+	return v
+}
+
+// RenderJobs is the table of jobs. ETA is for a job waiting at a site: the
+// start time the site's own scheduler has planned for it, and "-" where the
+// scheduler has not said.
+func RenderJobs(w io.Writer, jobs []JobView, now time.Time) {
 	tw := tabwriter.NewWriter(w, 0, 2, 2, ' ', 0)
-	fmt.Fprintln(tw, "JOBID\tNAME\tSTATE\tCLUSTER\tHANDLE\tNOTE")
+	fmt.Fprintln(tw, "JOBID\tNAME\tSTATE\tCLUSTER\tETA\tHANDLE\tNOTE")
 	for _, j := range jobs {
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n",
-			j.ID, j.Spec.Name(), j.State, dash(j.ClusterID), dash(j.RemoteHandle), dash(j.Note))
+		eta := "-"
+		if j.Site != nil && j.Site.ExpectedStart != nil && j.State == queue.Pending {
+			if d := j.Site.ExpectedStart.Sub(now).Round(time.Second); d >= 0 {
+				eta = "in " + short(d)
+			} else {
+				eta = "due " + short(-d) + " ago"
+			}
+		}
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
+			j.ID, j.Spec.Name(), j.State, dash(j.ClusterID), eta, dash(j.RemoteHandle), dash(j.Note))
 	}
 	_ = tw.Flush()
+}
+
+// short is a duration to the two largest units: 18m10s, 2h5m, 3d4h.
+func short(d time.Duration) string {
+	switch {
+	case d < time.Hour:
+		return d.Round(time.Second).String()
+	case d < 24*time.Hour:
+		d = d.Round(time.Minute)
+		return fmt.Sprintf("%dh%dm", int(d.Hours()), int(d.Minutes())%60)
+	}
+	d = d.Round(time.Hour)
+	return fmt.Sprintf("%dd%dh", int(d.Hours())/24, int(d.Hours())%24)
 }
 
 func dash(s string) string {
@@ -526,6 +744,189 @@ func (s *Server) cancelJob(w http.ResponseWriter, r *http.Request) {
 }
 
 // cancelAll stops every job still in flight.
+// RuleInfo is how the control plane chooses between the clusters a job
+// could run on.
+type RuleInfo struct {
+	Scorer string `json:"scorer"`
+	Waits  string `json:"waits"`
+	// Hold is what decides which waiting jobs are let go to a site.
+	Hold string `json:"hold,omitempty"`
+	// Forgot is how many sites had what was learned of them dropped, in the
+	// answer to a change that asked for it.
+	Forgot *int `json:"forgot,omitempty"`
+	// Move is when a job that has not started is taken back to be placed
+	// again.
+	Move string `json:"move,omitempty"`
+	// History, in the answer to a change, is what was done to the estimate
+	// of waits.
+	History string `json:"history,omitempty"`
+}
+
+// RuleChange asks for another rule. What is left out keeps its default,
+// not what is in force: a change says the whole rule.
+type RuleChange struct {
+	Scorer      string  `json:"scorer"`
+	WaitValue   float64 `json:"wait_value,omitempty"`
+	WaitFrom    string  `json:"wait_from,omitempty"`
+	UnknownWait string  `json:"unknown_wait,omitempty"`
+	Explore     float64 `json:"explore,omitempty"`
+	// Forget also drops what was learned of every site from work sent
+	// there (waits and trust), so the new rule starts as the first did.
+	Forget bool `json:"forget,omitempty"`
+	// History says what the control plane's estimate of waits (wait_from
+	// mixed and its parts) starts the rule knowing. It is learned from the
+	// event log and from nothing else, so this is a choice of events:
+	// "none" for nothing, "all" for the whole log, or "FROM..TO" for the
+	// events so numbered, taken as if the last of them had just happened.
+	// The last is for an experiment: every arm given the same stretch
+	// starts from the same history. Left out, the estimate stays as it is,
+	// or with Forget becomes "none".
+	History string `json:"history,omitempty"`
+	// MoveAfter and Patience say when a job a site has taken and not
+	// started is asked back to be placed again (manager.MovePolicy), as
+	// durations such as 3m. Like the rest of the rule, left out they are
+	// off: a job stays where it is placed.
+	MoveAfter string `json:"move_after,omitempty"`
+	Patience  string `json:"patience,omitempty"`
+	// Hold changes what decides which waiting jobs are let go (hold.Names).
+	// It answers another question than the rule does, so unlike the rest,
+	// left out it stays as it is.
+	Hold string `json:"hold,omitempty"`
+}
+
+// historyOf reads a History: whether anything is to be done, and the events.
+func historyOf(h string) (act bool, from, to uint64, err error) {
+	switch h {
+	case "":
+		return false, 0, 0, nil
+	case "none":
+		return true, 1, 0, errNoHistory
+	case "all":
+		return true, 0, 0, nil
+	}
+	a, b, ok := strings.Cut(h, "..")
+	if ok {
+		from, err = strconv.ParseUint(a, 10, 64)
+		if err == nil {
+			to, err = strconv.ParseUint(b, 10, 64)
+		}
+	}
+	if !ok || err != nil || from == 0 || to < from {
+		return false, 0, 0, fmt.Errorf("history %q (want none, all, or FROM..TO: two event numbers, as `fluxq events` gives them)", h)
+	}
+	return true, from, to, nil
+}
+
+// errNoHistory marks the history that is nothing; it is not a failure.
+var errNoHistory = errors.New("none")
+
+func (s *Server) ruleInfo() RuleInfo {
+	sc, w := s.M.Rule()
+	return RuleInfo{Scorer: sc.Name(), Waits: w.String(), Hold: s.M.HoldName(), Move: s.M.MoveRule().String()}
+}
+
+func (s *Server) rule(w http.ResponseWriter, _ *http.Request) { writeJSON(w, s.ruleInfo()) }
+
+func (s *Server) setRule(w http.ResponseWriter, r *http.Request) {
+	var c RuleChange
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<10)).Decode(&c); err != nil {
+		http.Error(w, "the rule: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	sc, err := score.Named(c.Scorer, c.WaitValue)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	waits, err := manager.ParseWaits(c.WaitFrom, c.UnknownWait, c.Explore)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	move, err := manager.ParseMove(c.MoveAfter, c.Patience)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	history := c.History
+	if history == "" && c.Forget {
+		history = "none"
+	}
+	relearn, from, to, err := historyOf(history)
+	if err != nil && err != errNoHistory {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	none := err == errNoHistory
+	if relearn && (s.M.Estimator == nil || s.Events == nil) {
+		if c.History != "" {
+			http.Error(w, "history: this control plane keeps no estimate of waits", http.StatusBadRequest)
+			return
+		}
+		relearn = false
+	}
+	// Everything asked for is checked before anything is changed.
+	var newHold hold.Hold
+	if c.Hold != "" {
+		if newHold, err = hold.Named(c.Hold); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+	}
+	var forgot *int
+	if c.Forget {
+		if s.Link == nil {
+			closeHold(newHold)
+			http.Error(w, "nothing is learned of sites here: this control plane has no site agents", http.StatusBadRequest)
+			return
+		}
+		n, err := s.Link.Forget()
+		if err != nil {
+			closeHold(newHold)
+			http.Error(w, "forget: "+err.Error(), http.StatusInternalServerError)
+			return
+		}
+		forgot = &n
+	}
+	learned := ""
+	if relearn {
+		switch {
+		case none:
+			s.M.Estimator.Reset()
+			learned = "the estimate of waits starts from nothing"
+		default:
+			asOf := time.Time{}
+			if to != 0 {
+				asOf = time.Now().UTC() // one stretch, as fresh to this rule as to any other given it
+			}
+			n, err := s.Events.Relearn(s.M.Estimator, from, to, asOf)
+			if err != nil {
+				closeHold(newHold)
+				http.Error(w, "history: "+err.Error(), http.StatusInternalServerError)
+				return
+			}
+			learned = fmt.Sprintf("the estimate of waits was learned again from %d events of the log (%s)", n, history)
+		}
+	}
+	s.M.SetRule(sc, waits)
+	s.M.SetMove(move)
+	if newHold != nil {
+		closeHold(s.M.SetHold(newHold))
+	}
+	info := s.ruleInfo()
+	info.Forgot = forgot
+	info.History = learned
+	writeJSON(w, info)
+}
+
+// closeHold lets go of a hold that is no longer used, where it holds a
+// connection (one served elsewhere).
+func closeHold(h hold.Hold) {
+	if c, ok := h.(io.Closer); ok {
+		_ = c.Close()
+	}
+}
+
 func (s *Server) cancelAll(w http.ResponseWriter, r *http.Request) {
 	ids := s.M.CancelAll()
 	if ids == nil {

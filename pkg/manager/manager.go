@@ -16,7 +16,9 @@ import (
 	"time"
 
 	"github.com/converged-computing/fluxq/pkg/cluster"
+	"github.com/converged-computing/fluxq/pkg/estimate"
 	"github.com/converged-computing/fluxq/pkg/graph"
+	"github.com/converged-computing/fluxq/pkg/hold"
 	"github.com/converged-computing/fluxq/pkg/identity"
 	"github.com/converged-computing/fluxq/pkg/jobspec"
 	"github.com/converged-computing/fluxq/pkg/matcher"
@@ -32,6 +34,14 @@ type Manager struct {
 	Queue   queue.Queue
 	Matcher matcher.Matcher
 	Policy  policy.Policy
+	// Hold (optional) decides which submitted jobs are let go each pass, to
+	// which sites and for what charge (pkg/hold). When nil the Policy does,
+	// as it always has: every job, in its order.
+	Hold hold.Hold
+	// Ledger (optional) is what users may spend. A job is charged what the
+	// Hold said when it is placed, and given it back when a site hands the
+	// job back.
+	Ledger  hold.Ledger
 	Scorer  score.Scorer
 	Trans   transform.Transformer
 	Drivers *cluster.Registry
@@ -51,6 +61,37 @@ type Manager struct {
 	// Wait (optional) is how long the cluster itself says this job would
 	// wait in its queue, in seconds, when it has said.
 	Wait func(cluster string, js jobspec.Jobspec) (seconds int, known bool)
+	// QueueWaits (optional) is that wait in each queue the cluster lets
+	// work into, for whoever is choosing a queue as well as a cluster.
+	QueueWaits func(cluster string, js jobspec.Jobspec) []matcher.QueueWait
+	// Price (optional) is what the cluster itself says one of its nodes
+	// costs for an hour, when it has said.
+	Price func(cluster string) (perNodeHour float64, known bool)
+	// Trust (optional) is the control plane's own record of the cluster: the
+	// chance a job it takes starts there, and the wait this job should
+	// expect given how the cluster's word has held up (nil when there is
+	// nothing to go on).
+	Trust func(cluster string, js jobspec.Jobspec) (trust float64, expectedWaitS *int, known bool)
+	// Learn (optional) is what the control plane has itself seen of the
+	// cluster (see Seen), and Waits how the wait a job is ranked on is
+	// arrived at from that and from what the cluster says.
+	Learn func(cluster string, js jobspec.Jobspec, ahead int) (Seen, bool)
+	Waits WaitPolicy
+	// Move is when a job that has not started is taken back from its site
+	// to be placed again (MovePolicy). The zero value never does.
+	Move    MovePolicy
+	movedAt time.Time
+	waiting map[string]*waiting
+	// Estimator (optional) is the control plane's estimate of each site's
+	// wait, asked when Waits says the wait is its (package estimate). It
+	// is told what happens by the event log, not by the manager.
+	Estimator estimate.Estimator
+	// ruleMu guards Scorer and Waits once the manager runs (SetRule).
+	ruleMu sync.RWMutex
+	// Cap (optional) is the most jobs a cluster says it takes from us at
+	// once (a site's max_active_jobs), when it has said. A cluster that
+	// has that many is not sent another until one ends.
+	Cap func(cluster string) (jobs int, known bool)
 	// CanRun, when set, is asked whether this particular job may be put on a
 	// cluster that is otherwise placeable. An allocation that ends before the
 	// job would is the case it exists for.
@@ -58,6 +99,9 @@ type Manager struct {
 
 	Tick   time.Duration
 	Logger *log.Logger
+	// Now (optional) is the clock; nil is the wall clock. A simulation moves
+	// it by hand.
+	Now func() time.Time
 
 	// Optional: when a job is impossible on the fleet, ask the Reconciler for a
 	// work-preserving reconfiguration. By default the suggestion is attached to
@@ -133,6 +177,13 @@ func (m *Manager) SubmitSigned(signed *identity.SignedJobspec, statementID strin
 	return id, err
 }
 
+func (m *Manager) now() time.Time {
+	if m.Now != nil {
+		return m.Now()
+	}
+	return time.Now()
+}
+
 func (m *Manager) submit(js jobspec.Jobspec, with func(*queue.Job)) (string, error) {
 	m.mu.Lock()
 	m.seq++
@@ -146,7 +197,7 @@ func (m *Manager) submit(js jobspec.Jobspec, with func(*queue.Job)) (string, err
 	}
 	id := jobID(m.seq)
 	m.mu.Unlock()
-	j := queue.Job{ID: id, Spec: js, State: queue.Submitted, SubmittedAt: time.Now()}
+	j := queue.Job{ID: id, Spec: js, State: queue.Submitted, SubmittedAt: m.now()}
 	if with != nil {
 		with(&j)
 	}
@@ -261,6 +312,7 @@ func (m *Manager) Step() {
 	if !m.dispatcherOwnsMonitoring() {
 		m.monitorOnce()
 	}
+	m.moveOnce()
 }
 
 // pipelineOwner is implemented by dispatchers that run their own monitor stage
@@ -272,10 +324,13 @@ func (m *Manager) dispatcherOwnsMonitoring() bool {
 	return ok && po.ownsMonitoring()
 }
 
-// scheduleOnce runs one pass: order the queue (policy), then for each job
-// Evaluate the fleet (satisfy-only), fail it if no cluster is feasible, else
-// rank the feasible clusters (scorer, random tie-break) and MatchAllocate the
-// best that has room. A feasible-but-full job stays queued and is retried.
+// scheduleOnce runs one pass. The queue policy (the hold) says which waiting
+// jobs go and in what order. Then for each job: the clusters it could be
+// sent to now are picked out from what is already known (where.go), the
+// graphs are asked only about those (satisfy-only), the feasible ones are
+// ranked (scorer, random tie-break) and the job is allocated on the best
+// that has room. A job no open cluster can run waits if a cluster that is
+// full, quiet or holding it off could run it, and fails if none could.
 func (m *Manager) scheduleOnce() {
 	prov := m.Queue.Provisional()
 	if m.Fleet == nil || m.Fleet.Len() == 0 {
@@ -286,49 +341,125 @@ func (m *Manager) scheduleOnce() {
 		}
 		return
 	}
+	// A job waits no longer than its submitter allowed: past the time signed
+	// into it no site will take it, so it is failed here and not offered
+	// round. This is what ends the wait for a site that never comes back.
+	prov = m.failOverdue(prov)
 	scorer := m.scorer()
-	block := m.Policy.HeadOfLineBlock()
-	for _, ordered := range m.Policy.Order(prov) {
-		j, ok := m.Queue.Get(ordered.ID)
-		if !ok || j.State != queue.Submitted {
-			continue
+	// The hold says which of them may go this pass, in what order, to which
+	// sites and for what charge. Without an answer nothing goes.
+	h := m.theHold()
+	resp, err := m.decide(h, prov)
+	if err != nil {
+		for _, j := range prov {
+			m.setNote(j, fmt.Sprintf("held: %s gave no decision: %v", h.Name(), err))
 		}
-		cands := m.evaluate(j.Spec)
-		if len(j.Sites) > 0 {
-			// The user signed this job for these clusters only. Nothing else
-			// is considered, so it cannot end up running in two places.
-			cands = m.onlySites(cands, j.Sites)
+		return
+	}
+	submitted := map[string]bool{}
+	for _, j := range prov {
+		submitted[j.ID] = true
+	}
+	for _, k := range resp.GetKept() {
+		if j, ok := m.Queue.Get(k.GetJob()); ok && submitted[j.ID] && j.State == queue.Submitted && k.GetReason() != "" {
+			m.setNote(j, k.GetReason())
 		}
+	}
+	block := resp.GetInOrder()
+	for _, rel := range resp.GetReleases() {
+		j, ok := m.Queue.Get(rel.GetJob())
+		if !ok || j.State != queue.Submitted || !submitted[j.ID] {
+			continue // not a job it was asked about, or named twice
+		}
+		submitted[j.ID] = false
+		// Where it may go is settled before any graph is asked (where.go):
+		// a cluster the job was not signed for or that turned it down is
+		// never asked about, and one nothing can be sent to now is asked
+		// about only below, when no open cluster can run the job.
+		w := m.where(j)
+		cands := m.evaluateOn(j.Spec, w.open)
 		feasible := feasibleOnly(cands)
 		if len(feasible) == 0 {
-			// A cluster whose agent has not reported its resources yet (it
-			// just enrolled, or we just restarted) is unknown, not unable.
-			// Nothing is impossible until every cluster has said what it has.
-			unknown := m.awaitingResources()
-			if len(j.Sites) > 0 {
-				// Only the sites it was signed for matter, and one that has
-				// not registered yet is waited for like one that has not
-				// reported yet.
-				waitFor := unknown[:0:0]
-				for _, site := range j.Sites {
-					if _, registered := m.Fleet.Get(site); !registered || contains(unknown, site) {
-						waitFor = append(waitFor, site)
+			// Nowhere it can be sent now. Whether it waits or fails turns on
+			// the clusters left out: could any of them run it?
+			could := m.couldRun(j.Spec, w.later)
+			if len(could) == 0 {
+				// A cluster whose agent has not reported its resources yet (it
+				// just enrolled, or we just restarted) is unknown, not unable.
+				// Nothing is impossible until every cluster has said what it has.
+				unknown := m.awaitingResources()
+				if len(j.Sites) > 0 {
+					// Only the sites it was signed for matter, and one that has
+					// not registered yet is waited for like one that has not
+					// reported yet.
+					waitFor := unknown[:0:0]
+					for _, site := range j.Sites {
+						if _, registered := m.Fleet.Get(site); !registered || contains(unknown, site) {
+							waitFor = append(waitFor, site)
+						}
 					}
+					unknown = waitFor
 				}
-				unknown = waitFor
-			}
-			if len(unknown) > 0 {
-				m.setNote(j, "waiting: no resource report yet from "+strings.Join(unknown, ", "))
-				if block {
-					break
+				if len(unknown) > 0 {
+					m.setNote(j, "waiting: no resource report yet from "+strings.Join(unknown, ", "))
+					if block {
+						break
+					}
+					continue
 				}
+				if w.declined {
+					// It has been refused everywhere it could run, which is a
+					// different answer from "impossible" and from "waiting".
+					m.failByID(j.ID, "declined by every cluster that could run it; last: "+lastWhy(j.Note))
+					continue
+				}
+				if len(j.Sites) > 0 {
+					m.failByID(j.ID, fmt.Sprintf("impossible: signed for %s only, which cannot satisfy this job (submit without --site to let it run elsewhere)", strings.Join(j.Sites, ", ")))
+					continue
+				}
+				m.failInfeasible(j) // impossible on this (non-empty) fleet
 				continue
 			}
-			if len(j.Sites) > 0 {
-				m.failByID(j.ID, fmt.Sprintf("impossible: signed for %s only, which cannot satisfy this job (submit without --site to let it run elsewhere)", strings.Join(j.Sites, ", ")))
+			// It could run somewhere, later. A cluster that said "not now"
+			// is waited for until the time it gave.
+			var next time.Time
+			nextAt := ""
+			for _, c := range could {
+				if at, held := w.notNow[c.Cluster]; held && (nextAt == "" || at.Before(next)) {
+					next, nextAt = at, c.Cluster
+				}
+			}
+			if nextAt != "" {
+				m.setNote(j, fmt.Sprintf("%severy cluster that could run it has said not now; %s is asked again at %s; last: %s",
+					notNowNote, nextAt, next.UTC().Format(time.RFC3339), lastWhy(j.Note)))
+				// Even under strict first come, first served, this job does
+				// not hold up the ones behind it. It has had its turn; what
+				// it waits for is a site's say-so, and a site saying "not
+				// now" to one job must not be able to stop every other.
 				continue
 			}
-			m.failInfeasible(j) // impossible on this (non-empty) fleet
+			// Otherwise it waits for a cluster that is quiet, or full, or
+			// whose policy does not take it as things stand. A cluster that
+			// was not asked has not turned the job down, so the job is not
+			// refused everywhere while one of those could still run it.
+			note := m.whyNotDispatchable(could, j.Spec)
+			if w.declined {
+				note += "; last: " + lastWhy(j.Note)
+			}
+			m.setNote(j, note)
+			// A job waiting for room at a site that has as many of our
+			// jobs as it takes does not hold up the ones behind it, even
+			// first come, first served: they may be for another site, and
+			// one site's limit must not stop every other.
+			atLimit := false
+			for _, c := range could {
+				if full, _ := m.full(c.Cluster); full {
+					atLimit = true
+				}
+			}
+			if block && !atLimit {
+				break
+			}
 			continue
 		}
 		// Rank before placing. Without this the order came from Matcher.Evaluate
@@ -359,34 +490,40 @@ func (m *Manager) scheduleOnce() {
 			}
 		}
 
-		// Emulated clusters are satisfy-only: they appear in /satisfy and in
-		// scoring, but are never dispatch targets — emulating a real submit is
-		// meaningless. Place only on clusters that can actually dispatch.
-		ranked := m.dispatchable(scored, j.Spec)
-		// A cluster that already turned this job down is not asked again.
-		// When that leaves nobody, the job has been refused everywhere it
-		// could run, which is a different answer from "waiting".
-		if len(ranked) > 0 && len(j.Declined) > 0 {
-			open := ranked[:0:0]
-			for _, c := range ranked {
-				if !contains(j.Declined, c.Cluster) {
-					open = append(open, c)
+		// Every cluster ranked can be sent the job now: the ones that cannot
+		// were left out before the search, and the record says which and why.
+		decision.NotAsked = w.notAsked
+		// A site the job was taken back from is passed over while one that
+		// has not had it can run it (move.go); the record says so.
+		ranked := notHadFirst(j, scored)
+		if len(ranked) < len(scored) {
+			for _, c := range scored {
+				if contains(j.TakenFrom, c.Cluster) {
+					decision.NotAsked = append(decision.NotAsked[:len(decision.NotAsked):len(decision.NotAsked)], score.NotAsked{Cluster: c.Cluster,
+						Why: "the job was taken back from it unstarted, and a site that has not had it can run it"})
 				}
 			}
-			if len(open) == 0 {
-				m.failByID(j.ID, "declined by every cluster that could run it; last: "+strings.TrimPrefix(j.Note, reschedulingNote))
-				continue
-			}
-			ranked = open
-		}
-		if len(ranked) == 0 {
-			m.setNote(j, m.whyNotDispatchable(scored, j.Spec))
-			if block {
-				break
-			}
-			continue
 		}
 
+		if len(rel.GetSites()) > 0 {
+			// The hold let it go to these sites only.
+			if ranked = only(ranked, rel.GetSites()); len(ranked) == 0 {
+				m.setNote(j, fmt.Sprintf("held: let go to %s, which cannot be sent it now", strings.Join(rel.GetSites(), ", ")))
+				if block {
+					break
+				}
+				continue
+			}
+		}
+		if m.Ledger != nil && rel.GetCharge() > 0 {
+			if err := m.Ledger.Charge(JobUser(j), j.ID, rel.GetCharge()); err != nil {
+				m.setNote(j, "held: "+err.Error())
+				if block {
+					break
+				}
+				continue
+			}
+		}
 		placed := false
 		for _, c := range ranked {
 			alloc, okA, err := m.Matcher.Allocate(j.Spec, c.Cluster)
@@ -398,6 +535,8 @@ func (m *Manager) scheduleOnce() {
 				j.AllocID = alloc.ID
 				j.ClusterID = alloc.ClusterID
 				j.Note = ""
+				j.Charge, j.Released = rel.GetCharge(), rel.GetReason()
+				j.ContestedWith = rel.GetContestedWith()
 				// The cluster actually taken may not be the top of the ranking:
 				// a higher one can be out of capacity at Allocate. Record what
 				// was chosen alongside how it was ranked, or the receipt implies
@@ -413,6 +552,9 @@ func (m *Manager) scheduleOnce() {
 			// okA=false: cluster full right now — fall through to next candidate
 		}
 		if !placed {
+			if m.Ledger != nil {
+				m.Ledger.Refund(j.ID)
+			}
 			m.setNote(j, fmt.Sprintf("waiting: %d feasible cluster(s), none with free capacity", len(feasible)))
 			if block {
 				break // strict FCFS: do not place jobs behind a blocked one
@@ -440,6 +582,9 @@ func (m *Manager) dispatchable(cands []matcher.Candidate, js jobspec.Jobspec) []
 			if ok, _ := m.CanRun(c.Cluster, js); !ok {
 				continue
 			}
+		}
+		if full, _ := m.full(c.Cluster); full {
+			continue
 		}
 		out = append(out, c)
 	}
@@ -474,10 +619,37 @@ func feasibleOnly(cands []matcher.Candidate) []matcher.Candidate {
 }
 
 func (m *Manager) scorer() score.Scorer {
+	m.ruleMu.RLock()
+	defer m.ruleMu.RUnlock()
 	if m.Scorer != nil {
 		return m.Scorer
 	}
 	return score.Default{}
+}
+
+func (m *Manager) waits() WaitPolicy {
+	m.ruleMu.RLock()
+	defer m.ruleMu.RUnlock()
+	return m.Waits
+}
+
+// Rule is how the control plane chooses between the clusters a job could
+// run on, now: the scorer, and what it takes a cluster's wait to be.
+func (m *Manager) Rule() (score.Scorer, WaitPolicy) {
+	return m.scorer(), m.waits()
+}
+
+// SetRule changes the rule while the control plane runs. Jobs already
+// placed stay where they are; every choice made after this is by the new
+// rule. It is not written down: a restart goes back to what it was
+// started with.
+func (m *Manager) SetRule(s score.Scorer, w WaitPolicy) {
+	m.ruleMu.Lock()
+	m.Scorer, m.Waits = s, w
+	m.ruleMu.Unlock()
+	if m.Logger != nil {
+		m.Logger.Printf("rule: now %s; waits: %s", m.scorer().Name(), w)
+	}
 }
 
 // Satisfy evaluates the fleet for a job and returns the ranked feasible
@@ -492,7 +664,17 @@ func (m *Manager) Satisfy(js jobspec.Jobspec) []matcher.Candidate {
 // that has stopped reporting is assumed to have nothing to give until it
 // reports again, so its free capacity is not counted and it ranks last.
 func (m *Manager) evaluate(js jobspec.Jobspec) []matcher.Candidate {
-	cands := m.Matcher.Evaluate(js)
+	return m.heardLately(js, m.Matcher.Evaluate(js))
+}
+
+// heardLately corrects the matcher's answers by what the clusters have said
+// since their last resource report: who is quiet, how long each says the job
+// would wait, what it costs there, what we have seen it do.
+func (m *Manager) heardLately(js jobspec.Jobspec, cands []matcher.Candidate) []matcher.Candidate {
+	if len(cands) == 0 {
+		return cands
+	}
+	placed := m.placed()
 	for i := range cands {
 		if m.Placeable != nil {
 			if ok, why := m.Placeable(cands[i].Cluster); !ok {
@@ -503,6 +685,36 @@ func (m *Manager) evaluate(js jobspec.Jobspec) []matcher.Candidate {
 		if m.Wait != nil && cands[i].Feasible {
 			if s, known := m.Wait(cands[i].Cluster, js); known {
 				cands[i].EstWaitS = &s
+			}
+		}
+		if m.QueueWaits != nil && cands[i].Feasible {
+			cands[i].Queues = m.QueueWaits(cands[i].Cluster, js)
+		}
+		if m.Trust != nil && cands[i].Feasible {
+			if t, expect, known := m.Trust(cands[i].Cluster, js); known {
+				cands[i].Trust, cands[i].ExpectedWaitS = &t, expect
+			}
+		}
+		if m.Price != nil && cands[i].Feasible {
+			if p, known := m.Price(cands[i].Cluster); known {
+				cands[i].PricePerNodeHour = &p
+			}
+		}
+		if m.Learn != nil && cands[i].Feasible {
+			// What is counted as on its way is ours to count: a job is
+			// placed here before its site has been told of it.
+			on := placed[cands[i].Cluster]
+			if v, ok := m.Learn(cands[i].Cluster, js, on.unstarted); ok {
+				v.Out, v.OutNodes = max(v.Out, on.unstarted), max(v.OutNodes, on.nodes)
+				waits := m.waits()
+				var est *estimate.Estimate
+				if m.Estimator != nil && waits.estimated() {
+					ask := estimate.Ask{Nodes: js.Nodes(), Ahead: v.Out, SaidS: cands[i].EstWaitS}
+					if e, ok := m.Estimator.Predict(cands[i].Cluster, ask, m.now()); ok {
+						est = &e
+					}
+				}
+				waits.apply(&cands[i], v, js.Nodes(), est)
 			}
 		}
 	}
@@ -744,11 +956,21 @@ func (m *Manager) monitorOnce() {
 			continue
 		}
 		if st == queue.Rejected || st == queue.Lost {
-			m.reschedule(j.ID, note) // this attempt is over; plan another
+			// This attempt is over; plan another.
+			if retry, notNow := m.deferred(c, j.RemoteHandle, st); notNow {
+				m.rescheduleLater(j.ID, note, retry)
+			} else {
+				m.reschedule(j.ID, note)
+			}
 			continue
 		}
 		if st != j.State || note != j.Note {
 			j.State, j.Note = st, note
+			if st.Terminal() {
+				if o, ok := drv.(cluster.Outcomer); ok {
+					j.Cause, j.Exit = o.Outcome(c, j.RemoteHandle)
+				}
+			}
 			_ = m.Queue.Update(j)
 			m.logf("status %s -> %s (%s)", j.ID, st, note)
 		}
@@ -837,9 +1059,9 @@ func (m *Manager) Cancel(jobID string) error {
 			}
 		}
 	}
-	note := "cancelled"
+	note := "cancelled with fluxq cancel"
 	if cancelErr != nil {
-		note = fmt.Sprintf("cancelled (remote: %v)", cancelErr)
+		note = fmt.Sprintf("cancelled with fluxq cancel (remote: %v)", cancelErr)
 	}
 	m.finishByID(jobID, queue.Cancelled, note)
 	return nil
@@ -873,6 +1095,9 @@ func (m *Manager) whyNotDispatchable(feasible []matcher.Candidate, js jobspec.Jo
 			}
 			if why == "" && m.CanRun != nil {
 				_, why = m.CanRun(c.Cluster, js)
+			}
+			if why == "" {
+				_, why = m.full(c.Cluster)
 			}
 			if why != "" {
 				quiet = append(quiet, c.Cluster+" ("+why+")")

@@ -17,12 +17,19 @@ BUILDENVVAR = CGO_CFLAGS="-I$(FLUX_SCHED_ROOT)" \
     -lflux-idset -lstdc++ -lczmq -ljansson -lhwloc -lboost_system -lflux-hostlist \
     -lboost_graph -lyaml-cpp"
 
-.PHONY: base-image all data test build run run-memory fluxion fluxion-test fluxcore fluxcore-test flux-test agent-e2e kubernetes-test bench fluxion-bench db-up db-down clean
+.PHONY: proto base-image all data test build run run-memory fluxion fluxion-test fluxcore fluxcore-test flux-test agent-e2e provisioner-e2e burst-test slurm-test kubernetes-test bench fluxion-bench db-up db-down clean
 .DEFAULT_GOAL := build
 
 all:             ## full build: REAL matcher + REAL flux dispatch (-tags fluxion,fluxcore); needs the flux-sched devcontainer
 	go get $(REAPI_BINDINGS)
 	mkdir -p bin && export $(BUILDENVVAR); go build -tags "fluxion fluxcore" -ldflags '-w' -o bin/fluxq ./cmd/fluxq
+
+proto:           ## regenerate Go and Python from proto/ (needs: pip install grpcio-tools; go install google.golang.org/protobuf/cmd/protoc-gen-go@v1.34.2 google.golang.org/grpc/cmd/protoc-gen-go-grpc@v1.5.1)
+	PATH="$$PATH:$$(go env GOPATH)/bin" python3 -m grpc_tools.protoc -I proto \
+	  --go_out=. --go_opt=module=github.com/converged-computing/fluxq \
+	  --go-grpc_out=. --go-grpc_opt=module=github.com/converged-computing/fluxq \
+	  --python_out=client/py --grpc_python_out=client/py --pyi_out=client/py \
+	  $$(cd proto && find . -name '*.proto' | sed 's|^\./||')
 
 data:            ## regenerate the JGF dataset
 	go run ./cmd/fluxq-datagen
@@ -30,8 +37,10 @@ data:            ## regenerate the JGF dataset
 test:            ## unit + integration tests (use the in-memory queue; offline)
 	go test ./...
 
-build:           ## build the demo (dev-double matcher)
-	mkdir -p bin && go build -o bin/fluxq ./cmd/fluxq
+build:           ## the default: bin/fluxq for this machine, and bin/fluxq-linux (static, linux/amd64) for the VM and login nodes
+	mkdir -p bin
+	CGO_ENABLED=0 go build -o bin/fluxq ./cmd/fluxq
+	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o bin/fluxq-linux ./cmd/fluxq
 
 serve:           ## start the fleet (empty; memory queue). Register clusters via the CLI.
 	go run ./cmd/fluxq serve
@@ -61,12 +70,25 @@ flux-test:       ## site agent and CLI tests against real Flux: each test starts
 
 agent-e2e:       ## site agent end to end: real binary, TLS, real Flux as the site (needs flux; no cgo)
 	mkdir -p bin && CGO_ENABLED=0 go build -o bin/fluxq ./cmd/fluxq
-	flux start --test-size=4 bash hack/e2e-agent.sh
+	flux start --test-size=4 bash test/e2e-agent.sh
+
+provisioner-e2e: ## a provisioner joins with the pin, takes a job, releases its fleet: real binary, a stand-in cloud (nothing is created; no flux needed)
+	mkdir -p bin && CGO_ENABLED=0 go build -o bin/fluxq ./cmd/fluxq
+	bash test/e2e-provisioner.sh
+
+burst-test:      ## many jobs at once to two sites under each policy (wait, spread, random, default): where they go, and that all run. Real binary, stand-in clouds
+	mkdir -p bin && CGO_ENABLED=0 go build -o bin/fluxq ./cmd/fluxq
+	bash test/e2e-burst.sh
+
+slurm-test:      ## site agent on Slurm: backend and allocation tests, then end to end, against the Slurm this machine reaches (short one-node jobs; `bash test/slurm-up.sh` starts one)
+	FLUXQ_REQUIRE_SLURM=1 go test -count=1 -run Slurm ./pkg/siteagent/
+	mkdir -p bin && CGO_ENABLED=0 go build -o bin/fluxq ./cmd/fluxq
+	bash test/e2e-slurm.sh
 
 kubernetes-test: ## site agent on Kubernetes: backend tests and end to end against the cluster kubectl points at (CI uses kind; no cgo)
 	FLUXQ_REQUIRE_KUBERNETES=1 go test -count=1 -run Kubernetes ./pkg/siteagent/
 	mkdir -p bin && CGO_ENABLED=0 go build -o bin/fluxq-static ./cmd/fluxq
-	FLUXQ_BIN=./bin/fluxq-static bash hack/e2e-kubernetes.sh
+	FLUXQ_BIN=./bin/fluxq-static bash test/e2e-kubernetes.sh
 
 bench:           ## SimMatcher match benchmarks (offline, no toolchain)
 	@go test -run x -bench . -benchmem ./pkg/matcher/ > /tmp/fluxq-bench.txt 2>&1 || (cat /tmp/fluxq-bench.txt; exit 1)

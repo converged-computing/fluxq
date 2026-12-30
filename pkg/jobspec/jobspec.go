@@ -70,6 +70,73 @@ func (j Jobspec) Name() string {
 	return ""
 }
 
+// Workflow is the label a user gives the jobs of one run of a workflow
+// (attributes.user.workflow), so they can be followed and listed together.
+// It is part of what the user signed. It says nothing about order: the tool
+// that runs the workflow decides what is submitted when.
+func (j Jobspec) Workflow() string {
+	if j.Attributes != nil && j.Attributes.User != nil {
+		if s, ok := j.Attributes.User["workflow"].(string); ok && len(s) <= 128 {
+			return s
+		}
+	}
+	return ""
+}
+
+// HoldTerms are what the user said the job is worth to them, for whatever
+// decides which waiting jobs go first (pkg/hold). They sit under their own
+// name, attributes.user.hold, and are part of what the user signed:
+//
+//	hold:
+//	  limits:  {price: 40}                  # the most of a metric accepted
+//	  weights: {price: 1, wait_s: 0.005}    # what one unit of a metric costs them
+//	  extras:  {bids: {...}}                # for one rule only, under its name
+//
+// The names are the ones sites make offers in. A value that is not a number
+// zero or above is left out, as if it had not been given.
+func (j Jobspec) HoldTerms() (limits, weights map[string]float64, extras map[string]map[string]any) {
+	if j.Attributes == nil || j.Attributes.User == nil {
+		return nil, nil, nil
+	}
+	terms, _ := j.Attributes.User["hold"].(map[string]any)
+	numbers := func(v any) map[string]float64 {
+		in, _ := v.(map[string]any)
+		var out map[string]float64
+		for name, raw := range in {
+			if n, isNum := numAttr(raw); isNum && n >= 0 && !math.IsInf(n, 0) && len(name) <= 64 && len(out) < 32 {
+				if out == nil {
+					out = map[string]float64{}
+				}
+				out[name] = n
+			}
+		}
+		return out
+	}
+	if each, ok := terms["extras"].(map[string]any); ok {
+		for name, raw := range each {
+			if v, isMap := raw.(map[string]any); isMap && len(name) <= 64 && len(extras) < 8 {
+				if extras == nil {
+					extras = map[string]map[string]any{}
+				}
+				extras[name] = v
+			}
+		}
+	}
+	return numbers(terms["limits"]), numbers(terms["weights"]), extras
+}
+
+// Account is who an unsigned job says it is charged to
+// (attributes.user.account). Nothing vouches for it: a signed job is charged
+// to the key that signed it and this is not read.
+func (j Jobspec) Account() string {
+	if j.Attributes != nil && j.Attributes.User != nil {
+		if s, ok := j.Attributes.User["account"].(string); ok && len(s) <= 128 {
+			return s
+		}
+	}
+	return ""
+}
+
 func (j Jobspec) Image() string {
 	if j.Attributes != nil && j.Attributes.User != nil {
 		if s, ok := j.Attributes.User["image"].(string); ok {
@@ -84,6 +151,16 @@ func (j Jobspec) Command() []string {
 		return j.Tasks[0].Command
 	}
 	return nil
+}
+
+// Queue is the queue (a Slurm partition) the job names, or "" for none.
+func (j Jobspec) Queue() string {
+	if j.Attributes != nil {
+		if s, ok := j.Attributes.System["queue"].(string); ok {
+			return s
+		}
+	}
+	return ""
 }
 
 func (j Jobspec) Duration() time.Duration {
@@ -248,6 +325,59 @@ func (j Jobspec) Exclusive() bool {
 func (j Jobspec) CoresPerNode() int { _, c, _, _ := j.counts(); return c }
 func (j Jobspec) GPUsPerNode() int  { _, _, g, _ := j.counts(); return g }
 func (j Jobspec) MemGBPerNode() int { _, _, _, m := j.counts(); return m }
+
+// Slots counts the task slots the job asks for in all, and the cores in one
+// of them. A slot is where one task runs, so a node with one slot of 16
+// cores is one task with 16 cores, and a node with 16 slots of one core is
+// 16 tasks.
+func (j Jobspec) Slots() (slots, coresPerSlot int) {
+	var cores func(rs []Resource, mult int) int
+	cores = func(rs []Resource, mult int) int {
+		n := 0
+		for _, r := range rs {
+			m := satMul(mult, max(r.Count, 1))
+			if r.Type == "core" {
+				n = satAdd(n, m)
+			}
+			n = satAdd(n, cores(r.With, m))
+		}
+		return n
+	}
+	var walk func(rs []Resource, mult int)
+	walk = func(rs []Resource, mult int) {
+		for _, r := range rs {
+			m := satMul(mult, max(r.Count, 1))
+			if r.Type == "slot" {
+				slots = satAdd(slots, m)
+				if c := cores(r.With, 1); c > coresPerSlot {
+					coresPerSlot = c
+				}
+				continue
+			}
+			walk(r.With, m)
+		}
+	}
+	walk(j.Resources, 1)
+	return slots, coresPerSlot
+}
+
+// Ranks is how many tasks the job runs, as Flux reads the jobspec: the total
+// it states, else its slots times the tasks a slot. Every site that runs
+// the job lays it out by this, so that one jobspec is the same parallel
+// program wherever it goes.
+func (j Jobspec) Ranks() int {
+	slots, _ := j.Slots()
+	if len(j.Tasks) == 0 {
+		return slots
+	}
+	if t := j.Tasks[0].Count["total"]; t > 0 {
+		return t
+	}
+	if ps := j.Tasks[0].Count["per_slot"]; ps > 1 {
+		return satMul(slots, ps)
+	}
+	return slots
+}
 
 // TasksTotal is a best-effort total rank count for stub transforms: honor an
 // explicit task total, else per_slot × nodes, else nodes.

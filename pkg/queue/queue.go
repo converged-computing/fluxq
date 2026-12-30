@@ -92,6 +92,14 @@ type Job struct {
 	// receipt describing a placement that did not happen is worse than none.
 	Decision any `json:",omitempty"`
 
+	// How the job left the hold (pkg/hold) the last time it was placed: what
+	// its user was charged, why it was let go, and the jobs it competed with
+	// for the same room. A job handed back by its site is charged again when
+	// it is next placed, and what it was charged before is given back.
+	Charge        float64  `json:",omitempty"`
+	Released      string   `json:",omitempty"`
+	ContestedWith []string `json:",omitempty"`
+
 	// set when an infeasible job was given a reconciliation suggestion
 	Suggestion    string           `json:",omitempty"` // rationale for a proposed reconfiguration
 	SuggestedSpec *jobspec.Jobspec `json:",omitempty"` // a jobspec that WOULD fit
@@ -102,12 +110,35 @@ type Job struct {
 	// Declined lists clusters this job has already been handed back from
 	// (rejected, lost, or wrong target). They are not tried again.
 	Declined []string `json:",omitempty"`
+	// NotBefore holds clusters that handed the job back for the time being
+	// (full, queue too deep, no capacity), each with the time it may be
+	// offered the job again. Unlike Declined it wears off.
+	NotBefore map[string]time.Time `json:",omitempty"`
+	// Deferrals counts those hand-backs. They are not the job's fault and do
+	// not count toward the Reschedules limit, but they are attempts: the next
+	// attempt number is Reschedules + Deferrals + 1.
+	Deferrals int `json:",omitempty"`
+	// TakenFrom lists clusters the control plane took this job back from
+	// because it had not started there. The job is not sent to one of them
+	// again while a cluster that has not had it could take it, and it is not
+	// taken back from where it is to go to one of them: a job goes round the
+	// fleet once, never back and forth. Unlike NotBefore it does not wear
+	// off, and unlike Declined the cluster did nothing wrong and is still
+	// somewhere the job can go when nothing else is.
+	TakenFrom []string `json:",omitempty"`
 	// StatementID is the id inside Signed, kept beside it so a repeated
 	// submission of the same signature can be recognized.
 	StatementID string `json:",omitempty"`
 	// Sites, when set, are the only clusters this job may be placed on. It
 	// comes from the signed statement, where the user bound the job to them.
 	Sites []string `json:"sites,omitempty"`
+
+	// Cause and Exit are why the job ended, as its site told it: "exit" is
+	// the program's own doing, "timeout" its time limit, "node" and "alloc"
+	// the site's. Empty when no site said (the job never reached one, or the
+	// site's scheduler gives no cause).
+	Cause string `json:",omitempty"`
+	Exit  *int   `json:",omitempty"`
 
 	UpdatedAt time.Time
 }
@@ -165,7 +196,14 @@ func (m *Memory) filter(pred func(Job) bool) []Job {
 			out = append(out, j)
 		}
 	}
-	sort.Slice(out, func(i, k int) bool { return out[i].SubmittedAt.Before(out[k].SubmittedAt) })
+	// Oldest first; two submitted at the same instant in the order of their
+	// ids, so the order never comes from the map.
+	sort.Slice(out, func(i, k int) bool {
+		if !out[i].SubmittedAt.Equal(out[k].SubmittedAt) {
+			return out[i].SubmittedAt.Before(out[k].SubmittedAt)
+		}
+		return out[i].ID < out[k].ID
+	})
 	return out
 }
 

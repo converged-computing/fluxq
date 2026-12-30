@@ -68,18 +68,43 @@ func Start(t testing.TB, nodes int) *Instance { return StartQueues(t, nodes) }
 // With no names the instance has the single anonymous queue.
 func StartQueues(t testing.TB, nodes int, queues ...string) *Instance {
 	t.Helper()
-	Available(t)
-	dir := t.TempDir()
-	uriFile := filepath.Join(dir, "uri")
-	args := []string{"start", fmt.Sprintf("--test-size=%d", nodes)}
+	var conf strings.Builder
 	if len(queues) > 0 {
-		var conf strings.Builder
 		for _, q := range queues {
 			fmt.Fprintf(&conf, "[queues.%s]\n", q)
 		}
 		fmt.Fprintf(&conf, "[policy.jobspec.defaults.system]\nqueue = %q\n", queues[0])
-		confFile := filepath.Join(dir, "queues.toml")
-		if err := os.WriteFile(confFile, []byte(conf.String()), 0o644); err != nil {
+	}
+	i := start(t, nodes, conf.String())
+	if len(queues) > 0 {
+		i.Release() // named queues begin stopped
+	}
+	return i
+}
+
+// StartProlog brings up an instance that runs the command before each job's
+// program, as a site's prolog does: the job has its nodes, and Flux calls it
+// running, but its program is not started until the command ends, and is
+// never started if the command fails.
+func StartProlog(t testing.TB, nodes int, command ...string) *Instance {
+	t.Helper()
+	quoted := make([]string, len(command))
+	for k, c := range command {
+		quoted[k] = fmt.Sprintf("%q", c)
+	}
+	return start(t, nodes, "[job-manager]\nplugins = [ { load = \"perilog.so\" } ]\n[job-manager.prolog]\ncommand = ["+strings.Join(quoted, ", ")+"]\n")
+}
+
+// start brings up an instance with the configuration given (TOML; "" for none).
+func start(t testing.TB, nodes int, conf string) *Instance {
+	t.Helper()
+	Available(t)
+	dir := t.TempDir()
+	uriFile := filepath.Join(dir, "uri")
+	args := []string{"start", fmt.Sprintf("--test-size=%d", nodes)}
+	if conf != "" {
+		confFile := filepath.Join(dir, "conf.toml")
+		if err := os.WriteFile(confFile, []byte(conf), 0o644); err != nil {
 			t.Fatal(err)
 		}
 		args = append(args, "--config-path="+confFile)
@@ -126,9 +151,6 @@ func StartQueues(t testing.TB, nodes int, queues ...string) *Instance {
 			<-done
 		}
 	})
-	if len(queues) > 0 {
-		i.Release() // named queues begin stopped
-	}
 	return i
 }
 
@@ -241,7 +263,29 @@ func (i *Instance) Job(id string) (Job, bool) {
 }
 
 // WaitState waits until the job is in one of the given states (RUN, SCHED, ...).
+// A job found in RUN is waited on until its program has started as well:
+// Flux calls a job running once it has its nodes, a moment (or, with a
+// prolog, much longer) before that. InProlog waits for a job that has not.
 func (i *Instance) WaitState(id string, states ...string) Job {
+	i.t.Helper()
+	j := i.waitState(id, states...)
+	if j.State == "RUN" {
+		_, _ = i.try("job", "wait-event", "--timeout=30", id, "start") // it may be over already
+	}
+	return j
+}
+
+// InProlog waits until the job has its nodes and its program has not been
+// started: the instance's prolog (StartProlog) is running for it.
+func (i *Instance) InProlog(id string) {
+	i.t.Helper()
+	i.waitState(id, "RUN")
+	if _, err := i.try("job", "wait-event", "--timeout=30", id, "prolog-start"); err != nil {
+		i.t.Fatalf("job %s: no prolog started for it: %v", id, err)
+	}
+}
+
+func (i *Instance) waitState(id string, states ...string) Job {
 	i.t.Helper()
 	var j Job
 	i.until(func() string { return fmt.Sprintf("job %s is %+v, want state %v", id, j, states) },

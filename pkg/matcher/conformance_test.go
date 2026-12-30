@@ -145,6 +145,10 @@ func benchEvaluate(b *testing.B, mk mkMatcher) {
 		if err != nil {
 			b.Fatalf("construct: %v", err)
 		}
+		// What is measured is the search, so nothing is answered from memory.
+		if r, ok := m.(matcher.Rememberer); ok {
+			r.Remember(false)
+		}
 		b.Run(fmt.Sprintf("clusters=%d", n), func(b *testing.B) {
 			b.ReportAllocs()
 			for i := 0; i < b.N; i++ {

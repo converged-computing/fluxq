@@ -97,6 +97,12 @@ func (m *SimMatcher) RemoveSubsystem(clusterID, name string) error {
 // subtree (cores nest under a socket).
 func nodeCapacity(g *graph.JGF, nodeID string) (cores, gpus, mem int) {
 	byID, children := g.IndexExported()
+	return nodeCapacityIn(byID, children, nodeID)
+}
+
+// nodeCapacityIn is nodeCapacity over an index already built, for a caller
+// that asks about every node of one graph.
+func nodeCapacityIn(byID map[string]*graph.Vertex, children map[string][]string, nodeID string) (cores, gpus, mem int) {
 	var walk func(id string)
 	walk = func(id string) {
 		for _, cid := range children[id] {
@@ -203,11 +209,12 @@ func (m *SimMatcher) fittingNodes(cg graph.ClusterGraph, js jobspec.Jobspec, onl
 	}
 	needCores, needGPU, needMem := js.CoresPerNode(), js.GPUsPerNode(), js.MemGBPerNode()
 	var fit []string
+	byID, children := g.IndexExported() // once, not once per node
 	for _, n := range g.VerticesOfTypeExported("node") {
 		if onlyFree && m.allocated[cg.ID][n.ID] {
 			continue
 		}
-		c, gp, mem := nodeCapacity(g, n.ID)
+		c, gp, mem := nodeCapacityIn(byID, children, n.ID)
 		if c >= needCores && gp >= needGPU && mem >= needMem {
 			fit = append(fit, n.ID)
 		}
@@ -215,30 +222,47 @@ func (m *SimMatcher) fittingNodes(cg graph.ClusterGraph, js jobspec.Jobspec, onl
 	return fit
 }
 
-// Evaluate: satisfy-only, one Candidate per cluster. No allocation.
-func (m *SimMatcher) Evaluate(js jobspec.Jobspec) []Candidate {
+// Evaluate: satisfy-only, one Candidate per cluster. No allocation. Every
+// subsystem graph of every cluster is asked at the same time (together.go).
+func (m *SimMatcher) Evaluate(js jobspec.Jobspec) []Candidate { return m.evaluate(js, nil) }
+
+// EvaluateOn is Evaluate for the clusters named only.
+func (m *SimMatcher) EvaluateOn(js jobspec.Jobspec, clusters []string) []Candidate {
+	return m.evaluate(js, among(clusters))
+}
+
+func (m *SimMatcher) evaluate(js jobspec.Jobspec, want map[string]bool) []Candidate {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	out := make([]Candidate, 0, len(m.order))
+	subs := required(js)
+	clusters := make([]graph.ClusterGraph, 0, len(m.order))
 	for _, id := range m.order {
-		cg := m.clusters[id]
-		c := Candidate{Cluster: id}
-		subsOK := true
-		for sub, section := range js.Requires {
-			if m.subsystemSatisfies(cg, sub, section) {
-				c.Matched = append(c.Matched, sub)
-			} else {
-				c.Missing = append(c.Missing, sub)
-				subsOK = false
-			}
+		if want == nil || want[id] {
+			clusters = append(clusters, m.clusters[id])
 		}
-		needNodes := js.Nodes()
-		structOK := len(m.fittingNodes(cg, js, false)) >= needNodes
+	}
+	run := newTogether()
+	ok := satisfyAll(run, clusters, js, subs)
+	// Containment is one more graph of each cluster, asked beside the rest.
+	needNodes := js.Nodes()
+	fitting, free := make([]int, len(clusters)), make([]int, len(clusters))
+	for i, cg := range clusters {
+		run.Go(func() {
+			fitting[i] = len(m.fittingNodes(cg, js, false))
+			free[i] = len(m.fittingNodes(cg, js, true))
+		})
+	}
+	run.Wait()
+	out := make([]Candidate, 0, len(clusters))
+	for i, cg := range clusters {
+		c := Candidate{Cluster: cg.ID}
+		subsOK := gate(&c, subs, ok[i])
+		structOK := fitting[i] >= needNodes
 		if !structOK {
 			c.Missing = append(c.Missing, graph.ContainmentSubsystem)
 		}
 		c.Feasible = subsOK && structOK
-		c.FreeNodes = len(m.fittingNodes(cg, js, true))
+		c.FreeNodes = free[i]
 		c.FreeNow = c.Feasible && c.FreeNodes >= needNodes
 		out = append(out, c)
 	}

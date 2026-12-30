@@ -25,10 +25,13 @@ func OptionsPath(dir string) string { return filepath.Join(dir, "agent.yaml") }
 
 // Options are the choices in the file. A nil field was not set there.
 type Options struct {
-	LongPoll        *bool              `json:"long_poll,omitempty"`
-	Wait            *string            `json:"wait,omitempty"`
-	DeclineOverWait *string            `json:"decline_over_wait,omitempty"`
-	Kubernetes      *KubernetesOptions `json:"kubernetes,omitempty"`
+	LongPoll         *bool              `json:"long_poll,omitempty"`
+	Wait             *string            `json:"wait,omitempty"`
+	DeclineOverWait  *string            `json:"decline_over_wait,omitempty"`
+	ReturnAfter      *string            `json:"return_after,omitempty"`
+	PricePerNodeHour *float64           `json:"price_per_node_hour,omitempty"`
+	OnTimeout        *string            `json:"on_timeout,omitempty"`
+	Kubernetes       *KubernetesOptions `json:"kubernetes,omitempty"`
 }
 
 // KubernetesOptions are read only by an agent whose site is Kubernetes.
@@ -61,14 +64,18 @@ const OptionsTemplate = `# Options for this site's agent: how ` + "`fluxq agent 
 # Flag: --long-poll
 #long_poll: false
 
-# How the site estimates how long a new job would wait in its queue. The
-# control plane uses the estimate to choose between sites.
-#   fcfs      the queue played forward first come, first served, taking each
-#             job's time limit as its run time. Simple, and pessimistic.
-#   windowed  the same, corrected by how this agent's recent jobs really
-#             fared (a sliding window), so it follows the site over time.
+# What the agent says about how long a job would wait in the site's queue.
+#   scheduler only what the site's own scheduler says, and nothing where it
+#             says nothing. For a new job: Slurm is asked when it would
+#             start; Flux cannot be asked, so the wait is the median its
+#             scheduler plans for the jobs of that size already waiting. For
+#             each waiting job: the start time the scheduler has planned.
+#   fcfs      a model worked out by the agent, not the scheduler's word: the
+#             queue played forward with backfill, each job taken to run to
+#             its time limit. It has been wrong in both directions.
+#   windowed  that model, corrected by how this agent's recent jobs fared.
 # Flag: --wait
-#wait: fcfs
+#wait: scheduler
 
 # Turn away work that policy allows when the site expects it to wait in the
 # shared queue longer than this, so the control plane places it somewhere it
@@ -76,6 +83,33 @@ const OptionsTemplate = `# Options for this site's agent: how ` + "`fluxq agent 
 # policy allows. Work for an allocation you hold is never turned away.
 # Flag: --decline-over-wait
 #decline_over_wait: 0s
+
+# Hand back work the site took that has still not started after this long in
+# the shared queue: the agent removes it from the queue and the control plane
+# places it somewhere else (it may come back here later). A duration such as
+# 30m or 2h. 0s leaves a job queued for as long as the scheduler keeps it. A
+# job that has started is never taken back, nor is work in an allocation you
+# hold.
+# Flag: --return-after
+#return_after: 0s
+
+# What one node here costs you for an hour, in whatever unit you count cost
+# in (dollars for a cloud; 0 for a cluster where your time is already
+# granted). It is told to the control plane, which can weigh it against how
+# long a job would wait when choosing between sites (fluxq serve --scorer
+# cost). -1 says nothing about price.
+# Flag: --price
+#price_per_node_hour: -1
+
+# What the site advises when a job reaches its time limit here: "stop" (the
+# job is over; running it again would only repeat it) or "elsewhere" (the
+# control plane runs it at another site and does not send it here again).
+# "elsewhere" is for a site where a job can hang, in its launch or on a bad
+# node, and be ended by the limit having done nothing; it also means a job
+# that was only given too little time is run a second time somewhere else,
+# so set it where the jobs' limits are known to be generous. No flag: set it
+# here.
+#on_timeout: stop
 
 # Only for a site enrolled with --manager kubernetes. Ignored otherwise.
 #kubernetes:
@@ -119,14 +153,29 @@ type Resolved struct {
 	LongPoll        bool
 	Wait            string
 	DeclineOverWait time.Duration
-	Kubernetes      KubernetesOptions
+	ReturnAfter     time.Duration
+	// PricePerNodeHour is negative when the site says nothing about price.
+	PricePerNodeHour float64
+	// TimeoutElsewhere says a job that reached its time limit here should
+	// be run somewhere else (on_timeout: elsewhere).
+	TimeoutElsewhere bool
+	Kubernetes       KubernetesOptions
 }
 
 // Resolve fills in the defaults and checks the values.
 func (o Options) Resolve() (Resolved, error) { return o.resolve() }
 
 func (o Options) resolve() (Resolved, error) {
-	r := Resolved{Wait: "fcfs", Kubernetes: KubernetesOptions{Namespace: "default"}}
+	r := Resolved{Wait: "scheduler", PricePerNodeHour: -1, Kubernetes: KubernetesOptions{Namespace: "default"}}
+	if p := o.PricePerNodeHour; p != nil {
+		switch {
+		case *p == -1:
+		case *p < 0 || *p > 1e9:
+			return r, errors.New("price_per_node_hour must be 0 or more (or -1 to say nothing)")
+		default:
+			r.PricePerNodeHour = *p
+		}
+	}
 	if o.LongPoll != nil {
 		r.LongPoll = *o.LongPoll
 	}
@@ -145,6 +194,25 @@ func (o Options) resolve() (Resolved, error) {
 			return r, errors.New("decline_over_wait cannot be negative")
 		}
 		r.DeclineOverWait = d
+	}
+	if o.ReturnAfter != nil {
+		d, err := time.ParseDuration(*o.ReturnAfter)
+		if err != nil {
+			return r, fmt.Errorf("return_after: %q is not a duration such as 30m", *o.ReturnAfter)
+		}
+		if d < 0 {
+			return r, errors.New("return_after cannot be negative")
+		}
+		r.ReturnAfter = d
+	}
+	if o.OnTimeout != nil {
+		switch *o.OnTimeout {
+		case "stop":
+		case "elsewhere":
+			r.TimeoutElsewhere = true
+		default:
+			return r, fmt.Errorf("on_timeout: %q is neither stop nor elsewhere", *o.OnTimeout)
+		}
 	}
 	if k := o.Kubernetes; k != nil {
 		r.Kubernetes = *k
@@ -181,6 +249,17 @@ func (r Resolved) Apply(a *Agent) error {
 	}
 	a.Config.LongPoll = a.Config.LongPoll || r.LongPoll
 	a.Estimator = est
+	a.QueueEvery = time.Minute
+	a.ReturnAfter = r.ReturnAfter
+	a.OnFailure = nil
+	if r.TimeoutElsewhere {
+		a.OnFailure = TimeoutElsewhere
+	}
+	a.Price = nil
+	if r.PricePerNodeHour >= 0 {
+		price := r.PricePerNodeHour
+		a.Price = &price
+	}
 	a.Decider = nil
 	if r.DeclineOverWait > 0 {
 		a.Decider = DeclineOverWait{MaxWaitS: int(r.DeclineOverWait / time.Second)}

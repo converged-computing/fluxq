@@ -76,8 +76,8 @@ kubectl create namespace "$NS"
 TOKEN=$(grep -o 'fqe1\.[A-Za-z0-9_-]*' "$work/enroll.out" | head -n 1)
 FLUXQ_ENROLL_TOKEN="$TOKEN" "$BIN" agent init --dir "$work/agent" --cluster kube --principal "$PUB"
 # The site's options: where its jobs go, and the image for a job that names none.
-grep -q '^#kubernetes:' "$work/agent/agent.yaml" || fail "agent init did not write the options template"
-printf 'kubernetes:\n  namespace: %s\n  image: %s\n' "$NS" "$IMAGE" >"$work/agent/agent.yaml"
+grep -q '^#kubernetes:' "$work/agent/kube/agent.yaml" || fail "agent init did not write the options template"
+printf 'kubernetes:\n  namespace: %s\n  image: %s\n' "$NS" "$IMAGE" >"$work/agent/kube/agent.yaml"
 "$BIN" agent options --dir "$work/agent"
 "$BIN" agent run --dir "$work/agent" >"$work/agent.log" 2>&1 &
 pids+=($!)
